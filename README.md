@@ -57,7 +57,7 @@ The loader still reports a **scrubber timeout** and proceeds. Its remaining tran
 | Script | Purpose |
 | --- | --- |
 | `Get-StartupStatus.ps1` | Read-only status snapshot and recent BitLocker startup history |
-| `Benchmark-Tensor.py` | Matched CUDA GEMM benchmark; run explicitly when needed |
+| `Benchmark-Tensor.py` | Run a matched CUDA GEMM benchmark and compare saved reports offline |
 | `Export-Results.ps1` | Export completed, protected-startup results without formatting-only rewrites |
 | `Validate-PublicProject.ps1` | Check publication paths, privacy, syntax, result fields and manual-only Actions |
 | `Cleanup-Project.ps1` | Recycle exact, verified scratch files from the private cleanup manifest |
@@ -82,6 +82,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Sync-Project.ps1 -
 ```
 
 The PowerShell tools support Windows PowerShell 5.1 and PowerShell 7. The status report counts recorded TPM v2 and recovery-password startups over 14 days by default. Set `-BootHistoryDays` for a different window. Unavailable queries appear as `null` with notes. Use throughput and firmware evidence to verify the tensor unlock.
+
+### Compare saved benchmark reports
+
+Use the raw JSON files from two `Benchmark-Tensor.py` runs. The comparison runs on the CPU with the Python standard library and prints median TFLOPS and percentage change for FP16, BF16, and the FP32 control.
+
+```powershell
+python .\scripts\Benchmark-Tensor.py --compare .\.local\results\baseline.json .\.local\results\candidate.json
+```
+
+The two reports must agree on GPU, NVIDIA driver, PyTorch and CUDA versions, and workload settings. Each needs passing numerical checks and a matching output sample hash for every mode. For a new unlocker build, keep the driver and runtime fixed and record the build used for each private run. See [results and methodology](docs/RESULTS.md).
 
 ## Recovery and local material
 

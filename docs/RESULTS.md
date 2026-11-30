@@ -11,6 +11,8 @@ The report concerns one MSI Vector GP76 12UHSO with a 16 GB RTX 3080 Ti Laptop G
 - Large outputs checked for finite values, and SHA256 of a `64 x 64` output sample matched stock for all three modes.
 - AC power connected; desktop active and clocks not pinned. Stock and unlocked measurements necessarily came from different boots.
 
+For a later build or driver, collect a fresh pair of raw reports under the same power and graphics settings. Use `Benchmark-Tensor.py --compare` to check that the GPU, driver, runtime, workload and output samples match before reading the percentage changes. Keep the build, boot conditions and raw reports with your private run records.
+
 ## Final protected-restart result
 
 | Mode | Stock TFLOPS | Unlocked TFLOPS | Gain |

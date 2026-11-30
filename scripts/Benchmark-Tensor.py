@@ -1,14 +1,145 @@
-"""Matched stock/unlocked GEMM benchmark; uses the existing PyTorch environment."""
+"""Run a matched CUDA GEMM benchmark or compare two saved reports on the CPU."""
 
 import argparse
+import csv
 import hashlib
 import json
+import math
+import re
 import statistics
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-import torch
+RUN_LABELS = ("stock", "unlocked", "current")
+MODES = ("fp16", "bf16", "fp32_control")
+MATCHED_FIELDS = (
+    "gpu", "torch", "cuda", "shape", "warmups", "samples_per_round",
+    "rounds", "seed", "tf32", "reduced_precision_reductions",
+)
+
+
+def report_driver(report, role):
+    drivers = set()
+    for phase in ("telemetry_before", "telemetry_after"):
+        snapshot = report.get(phase)
+        if not isinstance(snapshot, str):
+            raise ValueError(f"{role} report is missing {phase}.")
+        rows = csv.reader(snapshot.splitlines(), skipinitialspace=True)
+        matching_drivers = [
+            row[2].strip() for row in rows
+            if len(row) >= 3 and row[0].strip() == report["gpu"]
+        ]
+        if len(matching_drivers) != 1 or not re.fullmatch(r"\d+(?:\.\d+)+", matching_drivers[0]):
+            raise ValueError(f"{role} report needs one identifiable GPU driver in {phase}.")
+        drivers.add(matching_drivers[0])
+    if len(drivers) != 1:
+        raise ValueError(f"{role} report shows a driver change during the run.")
+    return drivers.pop()
+
+
+def positive_tflops(value, description):
+    message = f"{description} must be a positive finite number."
+    if type(value) not in (int, float):
+        raise ValueError(message)
+    try:
+        rate = float(value)
+    except OverflowError as error:
+        raise ValueError(message) from error
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError(message)
+    return rate
+
+
+def read_mode(mode, round_count, description):
+    if not isinstance(mode, dict):
+        raise ValueError(f"{description} results are incomplete.")
+    if mode.get("small_gemm_check_passed") is not True or mode.get("large_gemm_finite") is not True:
+        raise ValueError(f"{description} needs passing numerical checks.")
+    sample_hash = mode.get("output_sample_sha256")
+    if not isinstance(sample_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sample_hash):
+        raise ValueError(f"{description} needs a valid SHA-256 sample hash.")
+
+    rounds = mode.get("rounds")
+    if not isinstance(rounds, list) or len(rounds) != round_count:
+        raise ValueError(f"{description} has an incomplete round count.")
+    if any(not isinstance(result, dict) for result in rounds):
+        raise ValueError(f"{description} has an invalid round result.")
+    round_rates = [positive_tflops(result.get("tflops"), f"{description} round TFLOPS") for result in rounds]
+    median = positive_tflops(mode.get("median_tflops"), f"{description} median TFLOPS")
+    if not math.isclose(median, statistics.median(round_rates), rel_tol=1e-9):
+        raise ValueError(f"{description} median TFLOPS differs from the recorded rounds.")
+    return median, sample_hash.lower()
+
+
+def read_report(path, role):
+    try:
+        with path.open(encoding="utf-8-sig") as handle:
+            report = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{role} report could not be read as JSON.") from error
+    if not isinstance(report, dict) or report.get("label") not in RUN_LABELS:
+        raise ValueError(f"{role} file needs a benchmark report with a valid run label.")
+    for field in ("gpu", "torch", "cuda"):
+        value = report.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{role} report is missing {field}.")
+    shape = report.get("shape")
+    if not isinstance(shape, list) or len(shape) != 3:
+        raise ValueError(f"{role} report needs three matrix dimensions.")
+    if any(type(dimension) is not int or dimension <= 0 for dimension in shape):
+        raise ValueError(f"{role} report requires positive integer matrix dimensions.")
+    for field, minimum in (("warmups", 0), ("samples_per_round", 1), ("rounds", 1)):
+        value = report.get(field)
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"{role} report requires a valid {field} count.")
+    if type(report.get("seed")) is not int:
+        raise ValueError(f"{role} report requires an integer seed.")
+    for field in ("tf32", "reduced_precision_reductions"):
+        if report.get(field) is not False:
+            raise ValueError(f"{role} report requires {field} to be disabled.")
+
+    setup = {field: report[field] for field in MATCHED_FIELDS}
+    setup["driver_version"] = report_driver(report, role)
+    raw_modes = report.get("modes")
+    if not isinstance(raw_modes, dict) or set(raw_modes) != set(MODES):
+        raise ValueError(f"{role} report needs FP16, BF16, and FP32 control results.")
+    modes = {}
+    for mode in MODES:
+        modes[mode] = read_mode(raw_modes[mode], report["rounds"], f"{role} {mode}")
+    return report["label"], setup, modes
+
+
+def compare_reports(baseline_path, candidate_path):
+    baseline_label, baseline_setup, baseline_modes = read_report(baseline_path, "Baseline")
+    candidate_label, candidate_setup, candidate_modes = read_report(candidate_path, "Candidate")
+    mismatched_fields = [
+        field for field in baseline_setup if baseline_setup[field] != candidate_setup[field]
+    ]
+    if mismatched_fields:
+        raise ValueError(f"Benchmark settings differ in {', '.join(mismatched_fields)}.")
+
+    modes = {}
+    for mode in MODES:
+        baseline_rate, baseline_hash = baseline_modes[mode]
+        candidate_rate, candidate_hash = candidate_modes[mode]
+        if baseline_hash != candidate_hash:
+            raise ValueError(f"The output sample hash differs for {mode}.")
+        change_percent = (candidate_rate / baseline_rate - 1) * 100
+        if not math.isfinite(change_percent):
+            raise ValueError(f"The throughput change is outside the numeric range for {mode}.")
+        modes[mode] = {
+            "baseline_tflops": baseline_rate,
+            "candidate_tflops": candidate_rate,
+            "change_percent": change_percent,
+            "sample_hash_matched": True,
+        }
+    return {
+        "baseline_label": baseline_label,
+        "candidate_label": candidate_label,
+        "setup": baseline_setup,
+        "modes": modes,
+    }
 
 
 def telemetry():
@@ -20,13 +151,9 @@ def telemetry():
     return result.stdout.strip()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--label", choices=["stock", "unlocked", "current"], required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    if args.output.exists():
-        parser.error("Output already exists; choose a new filename.")
+def run_benchmark(run_label, output):
+    import torch
+
     if not torch.cuda.is_available():
         raise RuntimeError("The existing PyTorch installation cannot use CUDA.")
     if torch.cuda.device_count() != 1:
@@ -39,7 +166,7 @@ def main():
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     n, warmups, samples, rounds = 8192, 10, 60, 3
     report = {
-        "label": args.label,
+        "label": run_label,
         "utc": datetime.now(timezone.utc).isoformat(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
@@ -109,9 +236,35 @@ def main():
         torch.cuda.empty_cache()
 
     report["telemetry_after"] = telemetry()
-    with args.output.open("x", encoding="utf-8") as handle:
+    with output.open("x", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2)
-    print(f"Saved {args.output}", flush=True)
+    print(f"Saved {output}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--label", choices=RUN_LABELS, help="Label a new CUDA benchmark.")
+    parser.add_argument("--output", type=Path, help="Write a new raw benchmark report.")
+    parser.add_argument(
+        "--compare", type=Path, nargs=2, metavar=("BASELINE", "CANDIDATE"),
+        help="Compare two raw benchmark reports using only the Python standard library.",
+    )
+    args = parser.parse_args()
+    if args.compare is not None:
+        if args.label is not None or args.output is not None:
+            parser.error("Use --compare without --label or --output.")
+        try:
+            comparison = compare_reports(*args.compare)
+        except (ValueError, csv.Error) as error:
+            parser.error(str(error))
+        print(json.dumps(comparison, indent=2, allow_nan=False))
+        return
+
+    if args.label is None or args.output is None:
+        parser.error("A new benchmark requires --label and --output.")
+    if args.output.exists():
+        parser.error("Output already exists. Choose a new filename.")
+    run_benchmark(args.label, args.output)
 
 
 if __name__ == "__main__":
