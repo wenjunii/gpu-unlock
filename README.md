@@ -58,8 +58,8 @@ The loader still reports a **scrubber timeout** and proceeds. Its remaining tran
 | --- | --- |
 | `Get-StartupStatus.ps1` | Read-only status snapshot and recent BitLocker startup history |
 | `Benchmark-Tensor.py` | Run a matched CUDA GEMM benchmark and compare saved reports offline |
-| `Export-Results.ps1` | Export completed, protected-startup results without formatting-only rewrites |
-| `Validate-PublicProject.ps1` | Check publication paths, privacy, syntax, result fields and manual-only Actions |
+| `Export-Results.ps1` | Validate and export completed, protected-startup results |
+| `Validate-PublicProject.ps1` | Check publication paths, privacy, source syntax, benchmark values and manual-only Actions |
 | `Cleanup-Project.ps1` | Recycle exact, verified scratch files from the private cleanup manifest |
 | `Sync-Project.ps1` | Validate and sync public files through the GitHub review branch |
 
@@ -92,6 +92,8 @@ python .\scripts\Benchmark-Tensor.py --compare .\.local\results\baseline.json .\
 ```
 
 The two reports must agree on GPU, NVIDIA driver, PyTorch and CUDA versions, and workload settings. Each needs passing numerical checks and a matching output sample hash for every mode. For a new unlocker build, keep the driver and runtime fixed and record the build used for each private run. See [results and methodology](docs/RESULTS.md).
+
+The public aggregate comes from a completed protected-startup report. Before replacing `docs/results.json`, the exporter checks field types, protected-boot evidence and whether each saved gain agrees with its two throughput values. The same checks apply when Git validates staged or fetched results.
 
 ## Recovery and local material
 

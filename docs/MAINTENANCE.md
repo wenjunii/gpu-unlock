@@ -21,7 +21,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Validate-PublicPro
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Validate-PublicProject.ps1 -Staged
 ```
 
-Export requires a completed protected restart, Boolean verification flags and matched finite benchmark measurements. It writes aggregate fields to `docs/results.json`; unchanged data is left byte-for-byte intact even when PowerShell versions format JSON differently. No private report is needed to use a public clone.
+Export requires a completed protected restart, Boolean verification flags and matched finite benchmark measurements. The shared result validator checks field types and the arithmetic behind each gain. The exporter validates the full candidate before an atomic replacement of `docs/results.json`. Formatting-only differences skip the write across PowerShell versions. Public clones can validate the published aggregate on its own.
 
 Without `-Push`, sync is an offline, read-only preview. `-RefreshResults` requires `-Push`. A real run holds a per-project lock, optionally refreshes results, validates, processes registered scratch cleanup, and fetches `main` and the review branch in one request. A clean checkout can fast-forward documentation changes after every incoming commit passes the current validator. Changes to scripts, workflows, or publication and maintenance rules in the incoming history require manual review. A pull-request merge can fast-forward when every incoming tree matches the checked-out files exactly and passes validation. The run also stops on diverged history, unfinished Git operations, an unexpected Git root, or a fetch or push URL outside the public destination.
 
