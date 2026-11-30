@@ -3,9 +3,150 @@ param(
     [Parameter(Mandatory,ParameterSetName='Revision')]
     [ValidateNotNullOrEmpty()][string]$Revision,
     [Parameter(Mandatory,ParameterSetName='Index')]
-    [switch]$Staged
+    [switch]$Staged,
+    [Parameter(Mandatory,ParameterSetName='Result')]
+    [string]$ResultJson
 )
 $ErrorActionPreference='Stop'
+
+$taskSecretPatterns=@(
+    '-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----',
+    '(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})',
+    '(?<!\d)\d{6}(?:-\d{6}){7}(?!\d)',
+    '(?i)[A-Z]:[\\/]Users[\\/][A-Za-z0-9_. -]+[\\/]',
+    '(?i)/home/[A-Za-z0-9_.-]+/',
+    'S-1-5-21-\d+-\d+-\d+-\d+',
+    'eui\.[a-fA-F0-9]{16}',
+    'sk-[A-Za-z0-9_-]{24,}'
+)
+function Assert-PublicText([string]$Text,[string]$Path) {
+    if($Text.Contains([string][char]0)) { throw ('Binary content in public file: '+$Path) }
+    foreach($pattern in $taskSecretPatterns) {
+        if($Text -match $pattern) { throw ('Possible private data in '+$Path+'; inspect locally without printing the match.') }
+    }
+}
+
+function Assert-ResultKeys($Value,[string[]]$Keys,[string]$Path) {
+    if($Value -isnot [pscustomobject]) { throw "Aggregate $Path must be a JSON object." }
+    $actual=@($Value.PSObject.Properties.Name)
+    if($actual.Count -ne $Keys.Count -or @(Compare-Object $Keys $actual -CaseSensitive).Count) {
+        throw "Aggregate $Path has unexpected fields."
+    }
+}
+
+function Assert-ResultText($Value,[string]$Path) {
+    if($Value -isnot [string] -or [string]::IsNullOrWhiteSpace($Value)) {
+        throw "Aggregate $Path must be nonempty text."
+    }
+    Assert-PublicText $Value 'docs/results.json'
+}
+
+function Get-ResultNumber($Value,[string]$Path) {
+    if($Value -isnot [int] -and $Value -isnot [long] -and $Value -isnot [double] -and $Value -isnot [decimal]) {
+        throw "Aggregate $Path must be a JSON number."
+    }
+    $number=[double]$Value
+    if([double]::IsNaN($number) -or [double]::IsInfinity($number)) {
+        throw "Aggregate $Path must be finite."
+    }
+    return $number
+}
+
+function Assert-PublicResultJson([string]$Json) {
+    if([Text.Encoding]::UTF8.GetByteCount($Json) -gt 262144) { throw 'Oversized public aggregate.' }
+    Assert-PublicText $Json 'docs/results.json'
+    if(-not $Json.TrimStart([char]0xfeff).TrimStart().StartsWith('{',[StringComparison]::Ordinal)) {
+        throw 'The public aggregate must be a JSON object.'
+    }
+    try { $data=$Json | ConvertFrom-Json } catch { throw 'The public aggregate must be valid JSON.' }
+    Assert-ResultKeys $data @('schema_version','verified_at_utc','platform','setup','validation','performance','observations','limitations') 'root'
+    Assert-ResultKeys $data.platform @('laptop','gpu','driver','unlocker') 'platform'
+    Assert-ResultKeys $data.setup @('automatic_startup','usb_required','graphics_mode','fast_startup_enabled','secure_boot','bitlocker_protection','encryption_percent','memory_integrity','shim_verification','tpm_pcrs','pcr_policy_manually_modified') 'setup'
+    Assert-ResultKeys $data.validation @('protected_restart_before','protected_restart_after','recovery_prompt_observed','suspension_requested','numerical_checks') 'validation'
+    Assert-ResultKeys $data.observations @('peak_temperature_c','peak_power_w','thermal_slowdown_samples','gpu_whea_warnings_errors','known_warning') 'observations'
+    if((Get-ResultNumber $data.schema_version 'schema_version') -ne 1) { throw 'Unsupported aggregate result version.' }
+
+    # PowerShell 7 can parse timestamp strings into DateTime automatically.
+    $time=$data.verified_at_utc
+    if($time -is [datetime]) {
+        if($time.Kind -eq [DateTimeKind]::Unspecified) { throw 'Aggregate verified_at_utc requires a time zone.' }
+    } else {
+        $parsed=[datetimeoffset]::MinValue
+        if($time -isnot [string] -or $time -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})$' -or
+            -not [datetimeoffset]::TryParse($time,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$parsed)) {
+            throw 'Aggregate verified_at_utc requires a valid timestamp with a time zone.'
+        }
+    }
+
+    foreach($name in @('laptop','gpu','driver','unlocker')) { Assert-ResultText $data.platform.$name "platform.$name" }
+    Assert-ResultText $data.setup.graphics_mode 'setup.graphics_mode'
+    Assert-ResultText $data.validation.numerical_checks 'validation.numerical_checks'
+    foreach($name in @('automatic_startup','usb_required','fast_startup_enabled','secure_boot','memory_integrity','shim_verification','pcr_policy_manually_modified')) {
+        if($data.setup.$name -isnot [bool]) { throw "Aggregate setup.$name must be Boolean." }
+    }
+    foreach($name in @('recovery_prompt_observed','suspension_requested')) {
+        if($data.validation.$name -isnot [bool]) { throw "Aggregate validation.$name must be Boolean." }
+    }
+    if(-not $data.setup.automatic_startup -or -not $data.setup.secure_boot -or -not $data.setup.memory_integrity -or -not $data.setup.shim_verification -or
+        $data.setup.bitlocker_protection -isnot [string] -or $data.setup.bitlocker_protection -ne 'On' -or
+        (Get-ResultNumber $data.setup.encryption_percent 'setup.encryption_percent') -ne 100 -or
+        $data.validation.protected_restart_before -isnot [string] -or $data.validation.protected_restart_before -ne 'On' -or
+        $data.validation.protected_restart_after -isnot [string] -or $data.validation.protected_restart_after -ne 'On' -or
+        $data.validation.recovery_prompt_observed -or $data.validation.suspension_requested) {
+        throw 'The aggregate requires a completed, fully protected restart.'
+    }
+    $pcrs=$data.setup.tpm_pcrs
+    if($pcrs -isnot [array] -or -not $pcrs.Count) { throw 'The aggregate requires a TPM PCR list.' }
+    $seenPcrs=[Collections.Generic.HashSet[int]]::new()
+    foreach($pcr in $pcrs) {
+        $number=Get-ResultNumber $pcr 'setup.tpm_pcrs'
+        if($number -lt 0 -or $number -gt 23 -or $number -ne [Math]::Truncate($number) -or -not $seenPcrs.Add([int]$number)) {
+            throw 'The aggregate TPM PCR list must contain distinct indices from 0 through 23.'
+        }
+    }
+
+    if($data.performance -isnot [array] -or $data.performance.Count -ne 3) {
+        throw 'The three matched benchmark modes are required.'
+    }
+    $seenModes=@()
+    foreach($mode in $data.performance) {
+        Assert-ResultKeys $mode @('mode','stock_tflops','unlocked_tflops','gain_percent','sample_hash_matched') 'performance entry'
+        if($mode.mode -isnot [string] -or @('fp16','bf16','fp32_control') -cnotcontains $mode.mode -or $seenModes -ccontains $mode.mode) {
+            throw 'The three matched benchmark modes are required.'
+        }
+        $seenModes+=$mode.mode
+        if($mode.sample_hash_matched -isnot [bool] -or -not $mode.sample_hash_matched) { throw 'Matched numerical checks are required.' }
+        $stock=Get-ResultNumber $mode.stock_tflops 'performance.stock_tflops'
+        $unlocked=Get-ResultNumber $mode.unlocked_tflops 'performance.unlocked_tflops'
+        $gain=Get-ResultNumber $mode.gain_percent 'performance.gain_percent'
+        if($stock -le 0 -or $unlocked -le 0) { throw 'Benchmark throughput must be positive.' }
+        $expectedGain=($unlocked / $stock - 1) * 100
+        if([double]::IsInfinity($expectedGain) -or [Math]::Abs($gain-$expectedGain) -gt 1e-8) {
+            throw "Benchmark gain does not match the saved throughput for $($mode.mode)."
+        }
+    }
+
+    foreach($name in @('peak_temperature_c','peak_power_w')) {
+        if($null -ne $data.observations.$name) { $null=Get-ResultNumber $data.observations.$name "observations.$name" }
+    }
+    foreach($name in @('thermal_slowdown_samples','gpu_whea_warnings_errors')) {
+        if($null -eq $data.observations.$name) { continue }
+        $count=Get-ResultNumber $data.observations.$name "observations.$name"
+        if($count -lt 0 -or $count -ne [Math]::Truncate($count)) { throw "Aggregate observations.$name must be a nonnegative count." }
+    }
+    if($null -ne $data.observations.known_warning) {
+        if($data.observations.known_warning -isnot [string]) { throw 'Aggregate observations.known_warning must be text when present.' }
+        Assert-PublicText $data.observations.known_warning 'docs/results.json'
+    }
+    if($data.limitations -isnot [array]) { throw 'Aggregate limitations must be a list.' }
+    foreach($item in $data.limitations) { Assert-ResultText $item 'limitations entry' }
+}
+
+if($PSCmdlet.ParameterSetName -eq 'Result') {
+    Assert-PublicResultJson $ResultJson
+    return
+}
+
 $taskRoot=[IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
 $taskGitRoot=(& git -C $taskRoot rev-parse --show-toplevel) -join ''
 if($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath($taskGitRoot) -ine $taskRoot) { throw 'Refusing validation against another Git root.' }
@@ -76,34 +217,13 @@ if($null -ne $taskBlobIds) {
 } else { $taskVisible=@(Invoke-ValidationGit -GitArguments @('ls-files','--cached','--others','--exclude-standard')) }
 foreach($taskRel in $taskVisible) { if($taskAllowed -cnotcontains $taskRel) { throw ('Unlisted public Git candidate: '+$taskRel) } }
 if(@(Compare-Object @($taskAllowed) @($taskVisible | Select-Object -Unique)).Count) { throw 'Public candidate tree is incomplete.' }
-$taskSecretPatterns=@(
-    '-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----',
-    '(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})',
-    '(?<!\d)\d{6}(?:-\d{6}){7}(?!\d)',
-    '(?i)[A-Z]:[\\/]Users[\\/][A-Za-z0-9_. -]+[\\/]',
-    '(?i)/home/[A-Za-z0-9_.-]+/',
-    'S-1-5-21-\d+-\d+-\d+-\d+',
-    'eui\.[a-fA-F0-9]{16}',
-    'sk-[A-Za-z0-9_-]{24,}'
-)
 foreach($taskRel in $taskAllowed) {
     $taskText=Get-PublicText $taskRel
-    if($taskText.Contains([string][char]0)) { throw ('Binary content in public file: '+$taskRel) }
-    foreach($taskPattern in $taskSecretPatterns) { if($taskText -match $taskPattern) { throw ('Possible private data in '+$taskRel+'; inspect locally without printing the match.') } }
+    if($taskRel -ceq 'docs/results.json') { Assert-PublicResultJson $taskText; continue }
+    Assert-PublicText $taskText $taskRel
     if($taskRel.EndsWith('.ps1')) { $taskTokens=$null; $taskErrors=$null; [Management.Automation.Language.Parser]::ParseInput($taskText,[ref]$taskTokens,[ref]$taskErrors) | Out-Null; if($taskErrors.Count) { throw ('PowerShell parse error: '+$taskRel) } }
     if($taskRel.EndsWith('.json')) { $null=$taskText | ConvertFrom-Json }
 }
-function Assert-ResultKeys($Value,[string[]]$Keys) {
-    if($null -eq $Value -or @(Compare-Object $Keys @($Value.PSObject.Properties.Name)).Count) { throw 'Aggregate result schema is unexpected.' }
-}
-$taskData=(Get-PublicText 'docs/results.json') | ConvertFrom-Json
-Assert-ResultKeys $taskData @('schema_version','verified_at_utc','platform','setup','validation','performance','observations','limitations')
-Assert-ResultKeys $taskData.platform @('laptop','gpu','driver','unlocker')
-Assert-ResultKeys $taskData.setup @('automatic_startup','usb_required','graphics_mode','fast_startup_enabled','secure_boot','bitlocker_protection','encryption_percent','memory_integrity','shim_verification','tpm_pcrs','pcr_policy_manually_modified')
-Assert-ResultKeys $taskData.validation @('protected_restart_before','protected_restart_after','recovery_prompt_observed','suspension_requested','numerical_checks')
-Assert-ResultKeys $taskData.observations @('peak_temperature_c','peak_power_w','thermal_slowdown_samples','gpu_whea_warnings_errors','known_warning')
-if($taskData.schema_version -ne 1) { throw 'Unsupported aggregate result version.' }
-foreach($taskMode in $taskData.performance) { Assert-ResultKeys $taskMode @('mode','stock_tflops','unlocked_tflops','gain_percent','sample_hash_matched') }
 # Accept only the project's simple manual-trigger form, rather than a blacklist
 # of selected automatic events that could miss a different event name.
 $taskWorkflow=Get-PublicText '.github/workflows/manual-validation.yml'
