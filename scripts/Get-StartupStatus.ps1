@@ -3,6 +3,44 @@ param([ValidateRange(1,365)][int]$BootHistoryDays=14)
 
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT') { throw 'This startup diagnostic requires Windows.' }
+
+function Get-BenchmarkReference([string]$Path,[string[]]$NvidiaRows) {
+    $data=Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    $platform=$data.platform
+    foreach($field in @('laptop','gpu','driver','unlocker')) {
+        if($platform.$field -isnot [string] -or [string]::IsNullOrWhiteSpace($platform.$field)) {
+            throw 'Published benchmark metadata is incomplete.'
+        }
+    }
+    if($data.schema_version -ne 1 -or $null -eq $data.verified_at_utc) {
+        throw 'Published benchmark metadata is unsupported.'
+    }
+
+    # The public GPU name can include a VRAM suffix absent from nvidia-smi.
+    $gpuName=$platform.gpu.Trim() -replace ',\s*\d+(?:\.\d+)?\s+(?:GB|GiB)$',''
+    $observedDriver=$null
+    $driverMatches=$null
+    $matchingGpus=@($NvidiaRows | ConvertFrom-Csv -Header name,driver,display_active |
+        Where-Object { ([string]$_.name).Trim() -ieq $gpuName })
+    if($matchingGpus.Count -eq 1) {
+        $driver=([string]$matchingGpus[0].driver).Trim()
+        if($driver -match '^\d+(?:\.\d+)+$') {
+            $observedDriver=$driver
+            $driverMatches=$driver -ceq $platform.driver.Trim()
+        }
+    }
+
+    return [ordered]@{
+        verified_at_utc=([datetimeoffset]$data.verified_at_utc).ToUniversalTime().ToString('o')
+        laptop=$platform.laptop
+        gpu=$platform.gpu
+        unlocker=$platform.unlocker
+        benchmark_driver=$platform.driver
+        observed_driver=$observedDriver
+        driver_matches=$driverMatches
+    }
+}
+
 $taskPrincipal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 $taskAdmin=$taskPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $taskNotes=New-Object 'System.Collections.Generic.List[string]'
@@ -21,6 +59,15 @@ try {
     $taskRows=@(& $taskSmi.Source --query-gpu=name,driver_version,display_active --format=csv,noheader)
     if($LASTEXITCODE -ne 0) { throw 'GPU query failed.' }; $taskGPU=$taskRows
 } catch { $taskNotes.Add('NVIDIA GPU status unavailable.') }
+
+$taskBenchmarkReference=$null
+try {
+    $taskResultPath=Join-Path (Split-Path $PSScriptRoot -Parent) 'docs/results.json'
+    $taskBenchmarkReference=Get-BenchmarkReference $taskResultPath $taskGPU
+    if($null -eq $taskBenchmarkReference.observed_driver) {
+        $taskNotes.Add('A live driver version could not be identified for the benchmark GPU.')
+    }
+} catch { $taskNotes.Add('Published benchmark reference unavailable.') }
 
 # These events record which protector Windows used to start. They include no
 # current protection state and do not count prompts that were never completed.
@@ -65,4 +112,5 @@ if($taskBootHistoryAvailable) {
     notes=@($taskNotes.ToArray())
     note='Status flags do not establish the unlock; use throughput and firmware evidence.'
     bitlocker_boot_history=$taskBootHistory
+    benchmark_reference=$taskBenchmarkReference
 } | ConvertTo-Json -Depth 4
