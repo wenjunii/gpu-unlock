@@ -41,6 +41,28 @@ function Get-BenchmarkReference([string]$Path,[string[]]$NvidiaRows) {
     }
 }
 
+function Get-CurrentBootStatus([datetime]$StartedUtc,[object[]]$BootEvents) {
+    $windowEnd=$StartedUtc.AddMinutes(1)
+    $matchingEvents=@(foreach($event in $BootEvents) {
+        if($event.TimeCreated -isnot [datetime]) { continue }
+        $eventUtc=$event.TimeCreated.ToUniversalTime()
+        if($eventUtc -ge $StartedUtc -and $eventUtc -le $windowEnd) { $event }
+    })
+    $matchedEvent=if($matchingEvents.Count -eq 1) { $matchingEvents[0] }
+    $protector=if($matchedEvent) {
+        switch($matchedEvent.Id) {
+            24711 { 'tpm_v2' }
+            24652 { 'recovery_password' }
+        }
+    }
+    return [ordered]@{
+        started_at_utc=$StartedUtc.ToString('o')
+        bitlocker_protector=$protector
+        bitlocker_event_id=$(if($protector) { $matchedEvent.Id })
+        bitlocker_event_utc=$(if($protector) { $matchedEvent.TimeCreated.ToUniversalTime().ToString('o') })
+    }
+}
+
 $taskPrincipal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 $taskAdmin=$taskPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $taskNotes=New-Object 'System.Collections.Generic.List[string]'
@@ -72,6 +94,16 @@ try {
 # These events record which protector Windows used to start. They include no
 # current protection state and do not count prompts that were never completed.
 $taskHistoryStart=[DateTime]::UtcNow.AddDays(-$BootHistoryDays)
+$taskStartedUtc=$null
+try {
+    $taskLastBoot=(Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime).LastBootUpTime
+    if($taskLastBoot -isnot [datetime]) { throw 'Windows startup time is missing.' }
+    $taskStartedUtc=$taskLastBoot.ToUniversalTime()
+} catch { $taskNotes.Add('Windows startup time unavailable.') }
+
+# Extend the query when the current boot predates the requested history.
+$taskEventStart=$taskHistoryStart
+if($taskStartedUtc -and $taskStartedUtc -lt $taskEventStart) { $taskEventStart=$taskStartedUtc }
 $taskBootEvents=@()
 $taskBootHistoryAvailable=$true
 $taskBootHistory=$null
@@ -80,7 +112,7 @@ try {
         LogName='System'
         ProviderName='Microsoft-Windows-BitLocker-Driver'
         Id=24711,24652
-        StartTime=$taskHistoryStart
+        StartTime=$taskEventStart
     } -ErrorAction Stop)
 } catch {
     if($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
@@ -89,14 +121,25 @@ try {
     }
 }
 if($taskBootHistoryAvailable) {
-    $taskTpmStarts=@($taskBootEvents | Where-Object Id -eq 24711 | Sort-Object TimeCreated -Descending)
-    $taskRecoveryStarts=@($taskBootEvents | Where-Object Id -eq 24652 | Sort-Object TimeCreated -Descending)
+    $taskHistoryEvents=@($taskBootEvents | Where-Object {
+        $_.TimeCreated -is [datetime] -and $_.TimeCreated.ToUniversalTime() -ge $taskHistoryStart
+    })
+    $taskTpmStarts=@($taskHistoryEvents | Where-Object Id -eq 24711 | Sort-Object TimeCreated -Descending)
+    $taskRecoveryStarts=@($taskHistoryEvents | Where-Object Id -eq 24652 | Sort-Object TimeCreated -Descending)
     $taskBootHistory=[ordered]@{
         window_start_utc=$taskHistoryStart.ToString('o')
         tpm_v2_starts=$taskTpmStarts.Count
         recovery_password_starts=$taskRecoveryStarts.Count
         latest_tpm_v2_start_utc=$(if($taskTpmStarts.Count) { $taskTpmStarts[0].TimeCreated.ToUniversalTime().ToString('o') })
         latest_recovery_password_start_utc=$(if($taskRecoveryStarts.Count) { $taskRecoveryStarts[0].TimeCreated.ToUniversalTime().ToString('o') })
+    }
+}
+
+$taskCurrentBoot=$null
+if($taskStartedUtc) {
+    $taskCurrentBoot=Get-CurrentBootStatus $taskStartedUtc $taskBootEvents
+    if($taskBootHistoryAvailable -and $null -eq $taskCurrentBoot.bitlocker_protector) {
+        $taskNotes.Add('A BitLocker protector event could not be uniquely matched to the current Windows boot.')
     }
 }
 
@@ -113,4 +156,5 @@ if($taskBootHistoryAvailable) {
     note='Status flags do not establish the unlock; use throughput and firmware evidence.'
     bitlocker_boot_history=$taskBootHistory
     benchmark_reference=$taskBenchmarkReference
+    current_boot=$taskCurrentBoot
 } | ConvertTo-Json -Depth 4

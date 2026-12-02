@@ -56,7 +56,7 @@ The loader still reports a **scrubber timeout** and proceeds. Its remaining tran
 
 | Script | Purpose |
 | --- | --- |
-| `Get-StartupStatus.ps1` | Read-only startup and BitLocker history with a benchmark driver comparison |
+| `Get-StartupStatus.ps1` | Read-only BitLocker evidence for the current boot, startup history, and a benchmark driver comparison |
 | `Benchmark-Tensor.py` | Run a matched CUDA GEMM benchmark and compare saved reports offline |
 | `Export-Results.ps1` | Validate and export completed, protected-startup results |
 | `Validate-PublicProject.ps1` | Check publication paths, privacy, source syntax, benchmark values and manual-only Actions |
@@ -81,7 +81,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Sync-Project.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Sync-Project.ps1 -Push -RefreshResults
 ```
 
-The PowerShell tools support Windows PowerShell 5.1 and PowerShell 7. The status report counts recorded TPM v2 and recovery-password startups over 14 days by default. Set `-BootHistoryDays` for a different window. Unavailable queries appear as `null` with notes. Use throughput and firmware evidence to verify the tensor unlock.
+The PowerShell tools support Windows PowerShell 5.1 and PowerShell 7. The `current_boot` section shows when Windows started and identifies a BitLocker protector when a single matching event appears in the first minute. The history summary counts TPM v2 and recovery-password startups over 14 days by default. Set `-BootHistoryDays` for a different window. Unavailable queries appear as `null` with notes. Use throughput and firmware evidence to verify the tensor unlock.
 
 The `benchmark_reference` section pairs the published driver and unlocker versions with the live NVIDIA driver for a GPU whose name matches the benchmark. `driver_matches` is `false` when those driver versions differ and `null` when a single matching GPU with a readable version cannot be identified.
 
