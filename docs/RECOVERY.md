@@ -8,7 +8,9 @@ To keep stock startup, enter BIOS with **Delete**, put Windows Boot Manager firs
 
 ## Check recent BitLocker startups
 
-Run `.\scripts\Get-StartupStatus.ps1` from the project directory. The `bitlocker_boot_history` section counts recorded starts that used a TPM v2 protector or a recovery password and gives the most recent timestamp for each. It uses a 14-day window by default. A recovery screen that was dismissed before Windows started may leave no recovery-password startup record. The separate `bitlocker_protection` field comes from a live query that requires Administrator access.
+Run `.\scripts\Get-StartupStatus.ps1` from the project directory. The `current_boot` section shows Windows' reported startup time and the TPM v2 or recovery-password event that matches it. The script looks for a single event in the first minute after that time. Missing or ambiguous protector evidence appears as `null`.
+
+The `bitlocker_boot_history` section counts recorded startups and gives the most recent time for each protector. It uses a 14-day window by default. A recovery screen that was dismissed before Windows started may leave no recovery-password startup record. The `bitlocker_protection` field comes from a live query that requires Administrator access.
 
 ## Local rollback
 
