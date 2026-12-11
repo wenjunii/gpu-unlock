@@ -13,9 +13,10 @@ if(@($taskSecurity.TPMPCRProfiles).Count -ne 1) {
     throw 'An unambiguous TPM profile is required.'
 }
 # Select the public fields and preserve their types for validation.
+$taskCompletedUtc=([datetimeoffset]$taskReport.CompletedUtc).ToUniversalTime()
 $taskPublic=[ordered]@{
     schema_version=1
-    verified_at_utc=([datetimeoffset]$taskReport.CompletedUtc).ToUniversalTime().ToString('o')
+    verified_at_utc=$taskCompletedUtc.ToString('o')
     platform=[ordered]@{
         laptop=$taskReport.Computer
         gpu=$taskReport.GPU
@@ -78,7 +79,9 @@ if($taskExists) {
     }
     $taskExisting=Get-Content -LiteralPath $taskDestination -Raw | ConvertFrom-Json
     # PS7 can decode date strings automatically; PS5 leaves them as strings.
-    $taskExisting.verified_at_utc=([datetimeoffset]$taskExisting.verified_at_utc).ToUniversalTime().ToString('o')
+    $taskExistingUtc=([datetimeoffset]$taskExisting.verified_at_utc).ToUniversalTime()
+    if($taskExistingUtc -gt $taskCompletedUtc) { Write-Output 'Retained the newer published aggregate.'; return }
+    $taskExisting.verified_at_utc=$taskExistingUtc.ToString('o')
     if(($taskExisting | ConvertTo-Json -Depth 8 -Compress) -ceq $taskComparable) { Write-Output 'Sanitized aggregate already current; no file rewrite.'; return }
 }
 

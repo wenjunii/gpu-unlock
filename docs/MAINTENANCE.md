@@ -21,9 +21,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Validate-PublicPro
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Validate-PublicProject.ps1 -Staged
 ```
 
-Export requires a completed protected restart, Boolean verification flags and matched finite benchmark measurements. The shared result validator checks field types and the arithmetic behind each gain. The exporter validates the full candidate before an atomic replacement of `docs/results.json`. Formatting-only differences skip the write across PowerShell versions. Public clones can validate the published aggregate on its own.
+Export requires a completed protected restart, Boolean verification flags and matched finite benchmark measurements. The shared result validator checks field types and the arithmetic behind each gain. The exporter validates the full candidate before an atomic replacement of `docs/results.json`. Formatting-only differences and candidates older than the published verification time skip the write. Public clones can validate the published aggregate on its own.
 
-Without `-Push`, sync is an offline, read-only preview. `-RefreshResults` requires `-Push`. A real run holds a per-project lock, optionally refreshes results, validates, processes registered scratch cleanup, and fetches `main` and the review branch in one request. A clean checkout can fast-forward documentation changes after every incoming commit passes the current validator. Changes to scripts, workflows, or publication and maintenance rules in the incoming history require manual review. A pull-request merge can fast-forward when every incoming tree matches the checked-out files exactly and passes validation. The run also stops on diverged history, unfinished Git operations, an unexpected Git root, or a fetch or push URL outside the public destination.
+Without `-Push`, sync is an offline, read-only preview. `-RefreshResults` requires `-Push`. A real run holds a per-project lock, validates local files, and fetches `main` and the review branch in one request. It checks both branches and accepts any permitted fast-forward before refreshing results or processing registered scratch cleanup. A clean checkout can fast-forward documentation changes after every incoming commit passes the current validator. Changes to scripts, workflows, or publication and maintenance rules in the incoming history require manual review. A pull-request merge can fast-forward when every incoming tree matches the checked-out files exactly and passes validation. The run also stops on diverged history, unfinished Git operations, an unexpected Git root, or a fetch or push URL outside the public destination.
 
 Sync checks the staged blobs before committing and validates each unpublished commit before pushing the validated tip. This scan covers files that were added and later removed on the local branch. Git objects under public paths must be regular files. Nested result fields are also allowlisted.
 
@@ -33,7 +33,7 @@ Sync checks the staged blobs before committing and validates each unpublished co
 2. Review the changes in a GitHub pull request from that branch to `main`. Choose **Create a merge commit** to preserve the commit history and let the next sync fast-forward.
 3. Run sync again or let the daily job pick up the merge. Review any divergence before making further changes. Squash and rebase merges create different commit IDs and can make local `main` diverge.
 
-If the review branch contains commits absent from local `main`, sync stops before staging or pushing. Review those commits before continuing.
+Even with a clean checkout, sync stops if the review branch contains commits outside the local history and any permitted fast-forward from `main`. Review those commits before continuing.
 
 ## Automatic cleanup
 

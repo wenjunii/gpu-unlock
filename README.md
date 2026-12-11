@@ -95,7 +95,7 @@ python .\scripts\Benchmark-Tensor.py --compare .\.local\results\baseline.json .\
 
 The two reports must agree on GPU, NVIDIA driver, PyTorch and CUDA versions, and workload settings. Each needs passing numerical checks and a matching output sample hash for every mode. For a new unlocker build, keep the driver and runtime fixed and record the build used for each private run. See [results and methodology](docs/RESULTS.md).
 
-The public aggregate comes from a completed protected-startup report. Before replacing `docs/results.json`, the exporter checks field types, protected-boot evidence and whether each saved gain agrees with its two throughput values. The same checks apply when Git validates staged or fetched results.
+The public aggregate comes from a completed protected-startup report. Before replacing `docs/results.json`, the exporter checks field types, protected-boot evidence and whether each saved gain agrees with its two throughput values. A newer published aggregate takes precedence over an older local report. The same data checks apply when Git validates staged or fetched results.
 
 ## Recovery and local material
 
@@ -109,7 +109,7 @@ Completed disposable task artifacts are cleaned automatically after verification
 
 Regular sync runs locally at **09:15 America/New_York**. It fetches once and pushes validated public changes to `sync/gpu-project/review`. The same branch is reused, and a repeated run with the same files skips the push. To publish to protected `main`, open a pull request from the review branch and choose **Create a merge commit** so the published commits stay in the local history.
 
-A per-project lock prevents overlapping runs. Sync validates fetched commits before checkout and staged and unpublished files before push. It can fast-forward to a pull-request merge whose incoming commits contain exactly the local files. Incoming executable or maintenance-policy changes, divergence, and unfinished Git operations require review.
+A per-project lock prevents overlapping runs. Sync checks both branches before refreshing results or recycling scratch files. It validates fetched commits before checkout and staged and unpublished files before push. It can fast-forward to a pull-request merge whose incoming commits contain exactly the local files. Unexpected review-branch commits, incoming executable or maintenance-policy changes, divergence, and unfinished Git operations require review.
 
 Only files in `public-files.json` can be synced. The repository’s validation workflow runs **manually**. GitHub can run its separate CodeQL checks automatically. Local scheduled work requires this PC and the desktop app to be running. [OpenAI scheduled-task guidance](https://developers.openai.com/training/walkthroughs/scheduled-tasks).
 
