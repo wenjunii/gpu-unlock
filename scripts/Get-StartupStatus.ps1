@@ -4,7 +4,37 @@ param([ValidateRange(1,365)][int]$BootHistoryDays=14)
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT') { throw 'This startup diagnostic requires Windows.' }
 
-function Get-BenchmarkReference([string]$Path,[string[]]$NvidiaRows) {
+function ConvertFrom-NvidiaGpuRows([string[]]$Rows) {
+    foreach($row in ($Rows | ConvertFrom-Csv -Header name,driver_version,display_active,pci_device_id,vram_mib)) {
+        $driverVersion=([string]$row.driver_version).Trim()
+        if($driverVersion -notmatch '^\d+(?:\.\d+)+$') { $driverVersion=$null }
+
+        $displayActive=$null
+        switch(([string]$row.display_active).Trim()) {
+            'Enabled' { $displayActive=$true }
+            'Disabled' { $displayActive=$false }
+        }
+
+        $deviceId=([string]$row.pci_device_id).Trim()
+        $pciId=$null
+        if($deviceId -match '^0x([0-9a-f]{4})([0-9a-f]{4})$') {
+            # NVIDIA reports the device ID first and the vendor ID second.
+            $pciId=('{0}:{1}' -f $Matches[2],$Matches[1]).ToLowerInvariant()
+        }
+        $vram=0
+        if(-not [int]::TryParse(([string]$row.vram_mib).Trim(),[ref]$vram) -or $vram -le 0) { $vram=$null }
+
+        [pscustomobject]@{
+            name=([string]$row.name).Trim()
+            driver_version=$driverVersion
+            display_active=$displayActive
+            pci_id=$pciId
+            vram_mib=$vram
+        }
+    }
+}
+
+function Get-BenchmarkReference([string]$Path,[object[]]$GpuInventory) {
     $data=Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
     $platform=$data.platform
     foreach($field in @('laptop','gpu','driver','unlocker')) {
@@ -20,14 +50,10 @@ function Get-BenchmarkReference([string]$Path,[string[]]$NvidiaRows) {
     $gpuName=$platform.gpu.Trim() -replace ',\s*\d+(?:\.\d+)?\s+(?:GB|GiB)$',''
     $observedDriver=$null
     $driverMatches=$null
-    $matchingGpus=@($NvidiaRows | ConvertFrom-Csv -Header name,driver,display_active |
-        Where-Object { ([string]$_.name).Trim() -ieq $gpuName })
-    if($matchingGpus.Count -eq 1) {
-        $driver=([string]$matchingGpus[0].driver).Trim()
-        if($driver -match '^\d+(?:\.\d+)+$') {
-            $observedDriver=$driver
-            $driverMatches=$driver -ceq $platform.driver.Trim()
-        }
+    $matchingGpus=@($GpuInventory | Where-Object Name -eq $gpuName)
+    if($matchingGpus.Count -eq 1 -and $matchingGpus[0].driver_version) {
+        $observedDriver=$matchingGpus[0].driver_version
+        $driverMatches=$observedDriver -ceq $platform.driver.Trim()
     }
 
     return [ordered]@{
@@ -67,6 +93,7 @@ $taskPrincipal=New-Object Security.Principal.WindowsPrincipal([Security.Principa
 $taskAdmin=$taskPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $taskNotes=New-Object 'System.Collections.Generic.List[string]'
 $taskSB=$null; $taskSBVerified=$false; $taskBL=$null; $taskEncrypted=$null; $taskIntegrity=$null; $taskFastStartup=$null; $taskGPU=@()
+$taskGpuInventory=@()
 if($taskAdmin) {
     try { $taskSB=Confirm-SecureBootUEFI; $taskSBVerified=$true } catch { $taskNotes.Add('UEFI Secure Boot query unavailable.') }
     try { $taskVolume=Get-BitLockerVolume -MountPoint $env:SystemDrive; $taskBL=$taskVolume.ProtectionStatus.ToString(); $taskEncrypted=$taskVolume.EncryptionPercentage } catch { $taskNotes.Add('BitLocker query unavailable.') }
@@ -78,14 +105,23 @@ try { $taskDG=Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -Cla
 try { $taskValue=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name HiberbootEnabled).HiberbootEnabled; if($null -ne $taskValue){$taskFastStartup=([int]$taskValue -eq 1)} } catch { $taskNotes.Add('Fast Startup status unavailable.') }
 try {
     $taskSmi=Get-Command nvidia-smi -CommandType Application -ErrorAction Stop | Select-Object -First 1
-    $taskRows=@(& $taskSmi.Source --query-gpu=name,driver_version,display_active --format=csv,noheader)
-    if($LASTEXITCODE -ne 0) { throw 'GPU query failed.' }; $taskGPU=$taskRows
+    $taskRows=@(& $taskSmi.Source --query-gpu=name,driver_version,display_active,pci.device_id,memory.total --format=csv,noheader,nounits)
+    if($LASTEXITCODE -eq 0) {
+        # Preserve the original three-column strings for existing consumers.
+        $taskGPU=@($taskRows -replace '(?:,[^,]*){2}$','')
+    } else {
+        $taskRows=@(& $taskSmi.Source --query-gpu=name,driver_version,display_active --format=csv,noheader)
+        if($LASTEXITCODE -ne 0) { throw 'GPU query failed.' }
+        $taskGPU=$taskRows
+        $taskNotes.Add('NVIDIA PCI device ID and VRAM queries unavailable.')
+    }
+    $taskGpuInventory=@(ConvertFrom-NvidiaGpuRows $taskRows)
 } catch { $taskNotes.Add('NVIDIA GPU status unavailable.') }
 
 $taskBenchmarkReference=$null
 try {
     $taskResultPath=Join-Path (Split-Path $PSScriptRoot -Parent) 'docs/results.json'
-    $taskBenchmarkReference=Get-BenchmarkReference $taskResultPath $taskGPU
+    $taskBenchmarkReference=Get-BenchmarkReference $taskResultPath $taskGpuInventory
     if($null -eq $taskBenchmarkReference.observed_driver) {
         $taskNotes.Add('A live driver version could not be identified for the benchmark GPU.')
     }
@@ -152,6 +188,7 @@ if($taskStartedUtc) {
     memory_integrity=$taskIntegrity
     fast_startup_enabled=$taskFastStartup
     gpu=$taskGPU
+    gpu_inventory=$taskGpuInventory
     notes=@($taskNotes.ToArray())
     note='Status flags do not establish the unlock; use throughput and firmware evidence.'
     bitlocker_boot_history=$taskBootHistory
