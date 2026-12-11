@@ -17,25 +17,49 @@ MATCHED_FIELDS = (
     "gpu", "torch", "cuda", "shape", "warmups", "samples_per_round",
     "rounds", "seed", "tf32", "reduced_precision_reductions",
 )
+LEGACY_TELEMETRY_FIELDS = (
+    "name", "pci.bus_id", "driver_version", "pstate", "temperature.gpu",
+    "power.draw", "clocks.sm", "memory.used",
+)
+TELEMETRY_FIELDS = LEGACY_TELEMETRY_FIELDS + ("pci.device_id", "memory.total")
 
 
-def report_driver(report, role):
-    drivers = set()
+def report_gpu_metadata(report, role):
+    snapshots = []
     for phase in ("telemetry_before", "telemetry_after"):
         snapshot = report.get(phase)
         if not isinstance(snapshot, str):
             raise ValueError(f"{role} report is missing {phase}.")
         rows = csv.reader(snapshot.splitlines(), skipinitialspace=True)
-        matching_drivers = [
-            row[2].strip() for row in rows
+        matching_gpus = [
+            dict(zip(TELEMETRY_FIELDS, row)) for row in rows
             if len(row) >= 3 and row[0].strip() == report["gpu"]
         ]
-        if len(matching_drivers) != 1 or not re.fullmatch(r"\d+(?:\.\d+)+", matching_drivers[0]):
+        if len(matching_gpus) != 1:
             raise ValueError(f"{role} report needs one identifiable GPU driver in {phase}.")
-        drivers.add(matching_drivers[0])
-    if len(drivers) != 1:
-        raise ValueError(f"{role} report shows a driver change during the run.")
-    return drivers.pop()
+        gpu = matching_gpus[0]
+        driver = gpu["driver_version"].strip()
+        if not re.fullmatch(r"\d+(?:\.\d+)+", driver):
+            raise ValueError(f"{role} report needs a readable driver version in {phase}.")
+
+        # NVIDIA reports the device ID followed by the vendor ID.
+        pci = re.fullmatch(r"0x([0-9a-f]{4})([0-9a-f]{4})", gpu.get("pci.device_id", "").strip(), re.I)
+        vram = re.fullmatch(r"([0-9]{1,9})\s+MiB", gpu.get("memory.total", "").strip())
+        snapshots.append({
+            "driver_version": driver,
+            "pci_id": f"{pci[2]}:{pci[1]}".lower() if pci else None,
+            "vram_mib": (int(vram[1]) or None) if vram else None,
+        })
+
+    before, after = snapshots
+    metadata = {}
+    for field, value in before.items():
+        if value is None or after[field] is None:
+            continue
+        if value != after[field]:
+            raise ValueError(f"{role} report shows a change in {field} during the run.")
+        metadata[field] = value
+    return metadata
 
 
 def positive_tflops(value, description):
@@ -100,7 +124,7 @@ def read_report(path, role):
             raise ValueError(f"{role} report requires {field} to be disabled.")
 
     setup = {field: report[field] for field in MATCHED_FIELDS}
-    setup["driver_version"] = report_driver(report, role)
+    setup.update(report_gpu_metadata(report, role))
     raw_modes = report.get("modes")
     if not isinstance(raw_modes, dict) or set(raw_modes) != set(MODES):
         raise ValueError(f"{role} report needs FP16, BF16, and FP32 control results.")
@@ -113,8 +137,11 @@ def read_report(path, role):
 def compare_reports(baseline_path, candidate_path):
     baseline_label, baseline_setup, baseline_modes = read_report(baseline_path, "Baseline")
     candidate_label, candidate_setup, candidate_modes = read_report(candidate_path, "Candidate")
+    shared_setup = {
+        field: value for field, value in baseline_setup.items() if field in candidate_setup
+    }
     mismatched_fields = [
-        field for field in baseline_setup if baseline_setup[field] != candidate_setup[field]
+        field for field, value in shared_setup.items() if value != candidate_setup[field]
     ]
     if mismatched_fields:
         raise ValueError(f"Benchmark settings differ in {', '.join(mismatched_fields)}.")
@@ -137,18 +164,20 @@ def compare_reports(baseline_path, candidate_path):
     return {
         "baseline_label": baseline_label,
         "candidate_label": candidate_label,
-        "setup": baseline_setup,
+        "setup": shared_setup,
         "modes": modes,
     }
 
 
 def telemetry():
-    result = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name,pci.bus_id,driver_version,pstate,"
-         "temperature.gpu,power.draw,clocks.sm,memory.used", "--format=csv,noheader"],
-        capture_output=True, text=True, check=True,
-    )
-    return result.stdout.strip()
+    for fields in (TELEMETRY_FIELDS, LEGACY_TELEMETRY_FIELDS):
+        result = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={','.join(fields)}", "--format=csv,noheader"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    result.check_returncode()
 
 
 def run_benchmark(run_label, output):
