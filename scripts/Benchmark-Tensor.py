@@ -8,6 +8,7 @@ import math
 import re
 import statistics
 import subprocess
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -62,20 +63,33 @@ def report_gpu_metadata(report, role):
     return metadata
 
 
-def positive_tflops(value, description):
+def positive_number(value, description):
     message = f"{description} must be a positive finite number."
     if type(value) not in (int, float):
         raise ValueError(message)
     try:
-        rate = float(value)
+        number = float(value)
     except OverflowError as error:
         raise ValueError(message) from error
-    if not math.isfinite(rate) or rate <= 0:
+    if not math.isfinite(number) or number <= 0:
         raise ValueError(message)
-    return rate
+    return number
 
 
-def read_mode(mode, round_count, description):
+def gemm_tflops(shape, median_ms):
+    return 2 * math.prod(shape) / (median_ms / 1000) / 1e12
+
+
+@dataclass(frozen=True)
+class ModeResult:
+    median: float
+    sample_hash: str
+    minimum: float
+    maximum: float
+    timed_rounds: int
+
+
+def read_mode(mode, round_count, shape, description):
     if not isinstance(mode, dict):
         raise ValueError(f"{description} results are incomplete.")
     if mode.get("small_gemm_check_passed") is not True or mode.get("large_gemm_finite") is not True:
@@ -87,13 +101,29 @@ def read_mode(mode, round_count, description):
     rounds = mode.get("rounds")
     if not isinstance(rounds, list) or len(rounds) != round_count:
         raise ValueError(f"{description} has an incomplete round count.")
-    if any(not isinstance(result, dict) for result in rounds):
-        raise ValueError(f"{description} has an invalid round result.")
-    round_rates = [positive_tflops(result.get("tflops"), f"{description} round TFLOPS") for result in rounds]
-    median = positive_tflops(mode.get("median_tflops"), f"{description} median TFLOPS")
+    round_rates = []
+    timed_rounds = 0
+    for index, result in enumerate(rounds, start=1):
+        context = f"{description} round {index}"
+        if not isinstance(result, dict):
+            raise ValueError(f"{context} has an invalid result.")
+        rate = positive_number(result.get("tflops"), f"{context} TFLOPS")
+        round_rates.append(rate)
+        # Older reports can contain rates alone. Check every timing we do have.
+        if "median_ms" in result:
+            elapsed = positive_number(result["median_ms"], f"{context} median_ms")
+            try:
+                expected = gemm_tflops(shape, elapsed)
+            except (OverflowError, ZeroDivisionError) as error:
+                raise ValueError(f"{context} timing is outside the numeric range.") from error
+            if not math.isclose(rate, expected, rel_tol=1e-9):
+                raise ValueError(f"{context} TFLOPS does not match the matrix shape and median_ms.")
+            timed_rounds += 1
+
+    median = positive_number(mode.get("median_tflops"), f"{description} median TFLOPS")
     if not math.isclose(median, statistics.median(round_rates), rel_tol=1e-9):
         raise ValueError(f"{description} median TFLOPS differs from the recorded rounds.")
-    return median, sample_hash.lower()
+    return ModeResult(median, sample_hash.lower(), min(round_rates), max(round_rates), timed_rounds)
 
 
 def read_report(path, role):
@@ -130,11 +160,11 @@ def read_report(path, role):
         raise ValueError(f"{role} report needs FP16, BF16, and FP32 control results.")
     modes = {}
     for mode in MODES:
-        modes[mode] = read_mode(raw_modes[mode], report["rounds"], f"{role} {mode}")
+        modes[mode] = read_mode(raw_modes[mode], report["rounds"], shape, f"{role} {mode}")
     return report["label"], setup, modes
 
 
-def compare_reports(baseline_path, candidate_path):
+def compare_reports(baseline_path, candidate_path, *, table=False):
     baseline_label, baseline_setup, baseline_modes = read_report(baseline_path, "Baseline")
     candidate_label, candidate_setup, candidate_modes = read_report(candidate_path, "Candidate")
     shared_setup = {
@@ -148,25 +178,58 @@ def compare_reports(baseline_path, candidate_path):
 
     modes = {}
     for mode in MODES:
-        baseline_rate, baseline_hash = baseline_modes[mode]
-        candidate_rate, candidate_hash = candidate_modes[mode]
-        if baseline_hash != candidate_hash:
+        baseline = baseline_modes[mode]
+        candidate = candidate_modes[mode]
+        if baseline.sample_hash != candidate.sample_hash:
             raise ValueError(f"The output sample hash differs for {mode}.")
-        change_percent = (candidate_rate / baseline_rate - 1) * 100
+        change_percent = (candidate.median / baseline.median - 1) * 100
         if not math.isfinite(change_percent):
             raise ValueError(f"The throughput change is outside the numeric range for {mode}.")
         modes[mode] = {
-            "baseline_tflops": baseline_rate,
-            "candidate_tflops": candidate_rate,
+            "baseline_tflops": baseline.median,
+            "candidate_tflops": candidate.median,
             "change_percent": change_percent,
             "sample_hash_matched": True,
         }
-    return {
+    comparison = {
         "baseline_label": baseline_label,
         "candidate_label": candidate_label,
         "setup": shared_setup,
         "modes": modes,
     }
+    if table:
+        return comparison_table(comparison, baseline_modes, candidate_modes)
+    return comparison
+
+
+def comparison_table(comparison, baseline_modes, candidate_modes):
+    def rate_range(result):
+        return f"{result.median:.2f} [{result.minimum:.2f}, {result.maximum:.2f}]"
+
+    setup = comparison["setup"]
+    pci_id = setup.get("pci_id", "unavailable")
+    vram = f"{setup['vram_mib']} MiB" if "vram_mib" in setup else "unavailable"
+    lines = [
+        f"{setup['gpu']} | Driver {setup['driver_version']}",
+        f"PCI ID {pci_id} | VRAM {vram} | {setup['rounds']} rounds per mode",
+        f"Baseline ({comparison['baseline_label']}) vs candidate ({comparison['candidate_label']})",
+        "TFLOPS shown as median [min, max] across rounds",
+        "",
+        f"{'Mode':<13} {'Baseline':>22} {'Candidate':>22} {'Change':>9}",
+    ]
+    timed_rounds = 0
+    for mode in MODES:
+        baseline = baseline_modes[mode]
+        candidate = candidate_modes[mode]
+        timed_rounds += baseline.timed_rounds + candidate.timed_rounds
+        change = comparison["modes"][mode]["change_percent"]
+        name = mode.upper().replace("_CONTROL", " control")
+        lines.append(f"{name:<13} {rate_range(baseline):>22} {rate_range(candidate):>22} {change:>+8.2f}%")
+
+    total_rounds = 2 * len(MODES) * setup["rounds"]
+    lines.append("")
+    lines.append(f"Timings checked for {timed_rounds}/{total_rounds} rounds. All sample hashes matched.")
+    return "\n".join(lines)
 
 
 def telemetry():
@@ -246,7 +309,7 @@ def run_benchmark(run_label, output):
                 end.synchronize()
                 milliseconds.append(start.elapsed_time(end))
             median_ms = statistics.median(milliseconds)
-            tflops = 2 * n ** 3 / (median_ms / 1000) / 1e12
+            tflops = gemm_tflops(report["shape"], median_ms)
             round_results.append({"median_ms": median_ms, "tflops": tflops})
             print(f"{label} round {round_index + 1}: {tflops:.2f} TFLOPS", flush=True)
 
@@ -278,15 +341,21 @@ def main():
         "--compare", type=Path, nargs=2, metavar=("BASELINE", "CANDIDATE"),
         help="Compare two raw benchmark reports using only the Python standard library.",
     )
+    parser.add_argument(
+        "--table", action="store_true",
+        help="Show medians, round ranges and timing coverage for --compare.",
+    )
     args = parser.parse_args()
+    if args.table and args.compare is None:
+        parser.error("--table requires --compare BASELINE CANDIDATE.")
     if args.compare is not None:
         if args.label is not None or args.output is not None:
             parser.error("Use --compare without --label or --output.")
         try:
-            comparison = compare_reports(*args.compare)
+            comparison = compare_reports(*args.compare, table=args.table)
         except (ValueError, csv.Error) as error:
             parser.error(str(error))
-        print(json.dumps(comparison, indent=2, allow_nan=False))
+        print(comparison if args.table else json.dumps(comparison, indent=2, allow_nan=False))
         return
 
     if args.label is None or args.output is None:

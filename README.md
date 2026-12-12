@@ -89,13 +89,15 @@ The `benchmark_reference` section pairs the published driver and unlocker versio
 
 ### Compare saved benchmark reports
 
-Use the raw JSON files from two `Benchmark-Tensor.py` runs. The comparison runs on the CPU with the Python standard library and prints median TFLOPS and percentage change for FP16, BF16, and the FP32 control.
+Compare the raw JSON files from two `Benchmark-Tensor.py` runs offline using the Python standard library. Add `--table` to see median TFLOPS, the slowest and fastest rounds, and the percentage change for FP16, BF16, and the FP32 control. Omit `--table` for JSON output.
 
 ```powershell
-python .\scripts\Benchmark-Tensor.py --compare .\.local\results\baseline.json .\.local\results\candidate.json
+python .\scripts\Benchmark-Tensor.py --compare .\.local\results\baseline.json .\.local\results\candidate.json --table
 ```
 
-The two reports must agree on GPU name, NVIDIA driver, PyTorch and CUDA versions, and workload settings. New reports also capture PCI device ID and total VRAM. The comparison checks each hardware field when both reports have consistent values before and after their runs. Older reports and unavailable hardware fields still work with the required checks. Each report needs passing numerical checks and a matching output sample hash for every mode. For a new unlocker build, keep the driver and runtime fixed and record the build used for each private run. See [results and methodology](docs/RESULTS.md).
+The table counts how many rounds have timing data across both reports. For each recorded `median_ms`, the comparison uses the matrix dimensions and elapsed time to verify the saved TFLOPS. A mismatch identifies the report, mode and round. Older rounds with only a throughput value still contribute to the median and range.
+
+The two reports must agree on GPU name, NVIDIA driver, PyTorch and CUDA versions, and workload settings. The comparison also checks PCI device ID and total VRAM when both reports record those values before and after each run. Each mode must pass its numerical checks and have matching output sample hashes. For a new unlocker build, keep the driver and runtime fixed and record the build used for each private run. See [results and methodology](docs/RESULTS.md).
 
 The public aggregate comes from a completed protected-startup report. Before replacing `docs/results.json`, the exporter checks field types, protected-boot evidence and whether each saved gain agrees with its two throughput values. A newer published aggregate takes precedence over an older local report. The same data checks apply when Git validates staged or fetched results.
 
