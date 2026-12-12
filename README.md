@@ -81,7 +81,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Sync-Project.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Sync-Project.ps1 -Push -RefreshResults
 ```
 
-The PowerShell tools support Windows PowerShell 5.1 and PowerShell 7. The `current_boot` section shows when Windows started and identifies a BitLocker protector when a single matching event appears in the first minute. The history summary counts TPM v2 and recovery-password startups over 14 days by default. Set `-BootHistoryDays` for a different window. Unavailable queries appear as `null` with notes. Use throughput and firmware evidence to verify the tensor unlock.
+### Read the startup report
+
+The PowerShell tools support Windows PowerShell 5.1 and PowerShell 7. In `current_boot`, the script identifies the BitLocker protector when exactly one matching event appears in the first minute after Windows starts. Missing or ambiguous events leave the protector, event ID and event time as JSON `null`. The live `bitlocker_protection` query requires Administrator access.
+
+The `bitlocker_boot_history` section counts recorded TPM v2 and recovery-password startups over 14 days by default. Use `-BootHistoryDays` to change the window. A count of zero with a `null` timestamp means the log had no matching event in that window. If the history query fails, the entire section is `null` and `notes` explains why. Use throughput and firmware evidence to verify the tensor unlock.
 
 Use `gpu_inventory` to match an upstream report to your hardware. It lists each NVIDIA GPU's name, PCI vendor and device ID, total VRAM in MiB, driver version, and active display state. The GP76's RTX 3080 Ti Laptop reports `10de:2420` and `16384` MiB. Check the laptop model and tested boot configuration as well when reading compatibility reports.
 
@@ -97,7 +101,9 @@ python .\scripts\Benchmark-Tensor.py --compare .\.local\results\baseline.json .\
 
 The table counts how many rounds have timing data across both reports. For each recorded `median_ms`, the comparison uses the matrix dimensions and elapsed time to verify the saved TFLOPS. A mismatch identifies the report, mode and round. Older rounds with only a throughput value still contribute to the median and range.
 
-The two reports must agree on GPU name, NVIDIA driver, PyTorch and CUDA versions, and workload settings. The comparison also checks PCI device ID and total VRAM when both reports record those values before and after each run. Each mode must pass its numerical checks and have matching output sample hashes. For a new unlocker build, keep the driver and runtime fixed and record the build used for each private run. See [results and methodology](docs/RESULTS.md).
+The two reports must agree on GPU name, NVIDIA driver, PyTorch and CUDA versions, and workload settings. Each mode must pass its numerical checks and have matching output sample hashes.
+
+The comparison rejects conflicting PCI device IDs or VRAM sizes even if one of the readings is missing. A field appears in the matched setup only when both reports record it before and after each run. The table marks incomplete fields as `unavailable`. For a new unlocker build, keep the driver and runtime fixed and record the build used for each private run. See [results and methodology](docs/RESULTS.md).
 
 The public aggregate comes from a completed protected-startup report. Before replacing `docs/results.json`, the exporter checks field types, protected-boot evidence and whether each saved gain agrees with its two throughput values. A newer published aggregate takes precedence over an older local report. The same data checks apply when Git validates staged or fetched results.
 

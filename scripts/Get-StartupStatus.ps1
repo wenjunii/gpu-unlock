@@ -74,19 +74,24 @@ function Get-CurrentBootStatus([datetime]$StartedUtc,[object[]]$BootEvents) {
         $eventUtc=$event.TimeCreated.ToUniversalTime()
         if($eventUtc -ge $StartedUtc -and $eventUtc -le $windowEnd) { $event }
     })
-    $matchedEvent=if($matchingEvents.Count -eq 1) { $matchingEvents[0] }
-    $protector=if($matchedEvent) {
-        switch($matchedEvent.Id) {
-            24711 { 'tpm_v2' }
-            24652 { 'recovery_password' }
-        }
-    }
-    return [ordered]@{
+    # Windows PowerShell 5.1 can serialize an empty pipeline as {} instead of null.
+    $status=[ordered]@{
         started_at_utc=$StartedUtc.ToString('o')
-        bitlocker_protector=$protector
-        bitlocker_event_id=$(if($protector) { $matchedEvent.Id })
-        bitlocker_event_utc=$(if($protector) { $matchedEvent.TimeCreated.ToUniversalTime().ToString('o') })
+        bitlocker_protector=$null
+        bitlocker_event_id=$null
+        bitlocker_event_utc=$null
     }
+    if($matchingEvents.Count -ne 1) { return $status }
+
+    $matchedEvent=$matchingEvents[0]
+    switch($matchedEvent.Id) {
+        24711 { $status.bitlocker_protector='tpm_v2' }
+        24652 { $status.bitlocker_protector='recovery_password' }
+        default { return $status }
+    }
+    $status.bitlocker_event_id=$matchedEvent.Id
+    $status.bitlocker_event_utc=$matchedEvent.TimeCreated.ToUniversalTime().ToString('o')
+    return $status
 }
 
 $taskPrincipal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -166,8 +171,14 @@ if($taskBootHistoryAvailable) {
         window_start_utc=$taskHistoryStart.ToString('o')
         tpm_v2_starts=$taskTpmStarts.Count
         recovery_password_starts=$taskRecoveryStarts.Count
-        latest_tpm_v2_start_utc=$(if($taskTpmStarts.Count) { $taskTpmStarts[0].TimeCreated.ToUniversalTime().ToString('o') })
-        latest_recovery_password_start_utc=$(if($taskRecoveryStarts.Count) { $taskRecoveryStarts[0].TimeCreated.ToUniversalTime().ToString('o') })
+        latest_tpm_v2_start_utc=$null
+        latest_recovery_password_start_utc=$null
+    }
+    if($taskTpmStarts.Count) {
+        $taskBootHistory.latest_tpm_v2_start_utc=$taskTpmStarts[0].TimeCreated.ToUniversalTime().ToString('o')
+    }
+    if($taskRecoveryStarts.Count) {
+        $taskBootHistory.latest_recovery_password_start_utc=$taskRecoveryStarts[0].TimeCreated.ToUniversalTime().ToString('o')
     }
 }
 

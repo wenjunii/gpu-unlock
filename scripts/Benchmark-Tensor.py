@@ -54,13 +54,18 @@ def report_gpu_metadata(report, role):
 
     before, after = snapshots
     metadata = {}
+    incomplete = set()
     for field, value in before.items():
-        if value is None or after[field] is None:
-            continue
-        if value != after[field]:
+        if value is not None and after[field] is not None and value != after[field]:
             raise ValueError(f"{role} report shows a change in {field} during the run.")
-        metadata[field] = value
-    return metadata
+        # A single reading can contradict the other run even when it cannot
+        # establish a match on its own.
+        if value is None or after[field] is None:
+            incomplete.add(field)
+        observed = value if value is not None else after[field]
+        if observed is not None:
+            metadata[field] = observed
+    return metadata, incomplete
 
 
 def positive_number(value, description):
@@ -154,19 +159,20 @@ def read_report(path, role):
             raise ValueError(f"{role} report requires {field} to be disabled.")
 
     setup = {field: report[field] for field in MATCHED_FIELDS}
-    setup.update(report_gpu_metadata(report, role))
+    gpu_metadata, incomplete = report_gpu_metadata(report, role)
+    setup.update(gpu_metadata)
     raw_modes = report.get("modes")
     if not isinstance(raw_modes, dict) or set(raw_modes) != set(MODES):
         raise ValueError(f"{role} report needs FP16, BF16, and FP32 control results.")
     modes = {}
     for mode in MODES:
         modes[mode] = read_mode(raw_modes[mode], report["rounds"], shape, f"{role} {mode}")
-    return report["label"], setup, modes
+    return report["label"], setup, modes, incomplete
 
 
 def compare_reports(baseline_path, candidate_path, *, table=False):
-    baseline_label, baseline_setup, baseline_modes = read_report(baseline_path, "Baseline")
-    candidate_label, candidate_setup, candidate_modes = read_report(candidate_path, "Candidate")
+    baseline_label, baseline_setup, baseline_modes, baseline_incomplete = read_report(baseline_path, "Baseline")
+    candidate_label, candidate_setup, candidate_modes, candidate_incomplete = read_report(candidate_path, "Candidate")
     shared_setup = {
         field: value for field, value in baseline_setup.items() if field in candidate_setup
     }
@@ -175,6 +181,8 @@ def compare_reports(baseline_path, candidate_path, *, table=False):
     ]
     if mismatched_fields:
         raise ValueError(f"Benchmark settings differ in {', '.join(mismatched_fields)}.")
+    for field in baseline_incomplete | candidate_incomplete:
+        shared_setup.pop(field, None)
 
     modes = {}
     for mode in MODES:
