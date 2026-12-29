@@ -10,6 +10,7 @@ import os
 import re
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -31,24 +32,28 @@ LEGACY_TELEMETRY_FIELDS = (
 TELEMETRY_FIELDS = LEGACY_TELEMETRY_FIELDS + ("pci.device_id", "memory.total")
 
 
+def gpu_snapshot(report, role, phase):
+    snapshot = report.get(phase)
+    if not isinstance(snapshot, str):
+        raise ValueError(f"{role} report is missing {phase}.")
+    rows = csv.reader(snapshot.splitlines(), skipinitialspace=True)
+    matching_gpus = [
+        dict(zip(TELEMETRY_FIELDS, row)) for row in rows
+        if len(row) >= 3 and row[0].strip() == report["gpu"]
+    ]
+    if len(matching_gpus) != 1:
+        raise ValueError(f"{role} report needs one identifiable GPU driver in {phase}.")
+    gpu = matching_gpus[0]
+    driver = gpu["driver_version"].strip()
+    if not re.fullmatch(r"\d+(?:\.\d+)+", driver):
+        raise ValueError(f"{role} report needs a readable driver version in {phase}.")
+    return gpu, driver
+
+
 def report_gpu_metadata(report, role):
     snapshots = []
     for phase in ("telemetry_before", "telemetry_after"):
-        snapshot = report.get(phase)
-        if not isinstance(snapshot, str):
-            raise ValueError(f"{role} report is missing {phase}.")
-        rows = csv.reader(snapshot.splitlines(), skipinitialspace=True)
-        matching_gpus = [
-            dict(zip(TELEMETRY_FIELDS, row)) for row in rows
-            if len(row) >= 3 and row[0].strip() == report["gpu"]
-        ]
-        if len(matching_gpus) != 1:
-            raise ValueError(f"{role} report needs one identifiable GPU driver in {phase}.")
-        gpu = matching_gpus[0]
-        driver = gpu["driver_version"].strip()
-        if not re.fullmatch(r"\d+(?:\.\d+)+", driver):
-            raise ValueError(f"{role} report needs a readable driver version in {phase}.")
-
+        gpu, driver = gpu_snapshot(report, role, phase)
         # NVIDIA reports the device ID followed by the vendor ID.
         pci = re.fullmatch(r"0x([0-9a-f]{4})([0-9a-f]{4})", gpu.get("pci.device_id", "").strip(), re.I)
         vram = re.fullmatch(r"([0-9]{1,9})\s+MiB", gpu.get("memory.total", "").strip())
@@ -170,6 +175,8 @@ def read_report(path, role):
             report = json.load(handle)
     except (OSError, ValueError) as error:
         raise ValueError(f"{role} report could not be read as JSON.") from error
+    if isinstance(report, dict) and report.get("status") == "stopped":
+        raise ValueError(f"{role} is a stopped-run diagnostic. Comparison requires a completed report.")
     if not isinstance(report, dict) or report.get("label") not in RUN_LABELS:
         raise ValueError(f"{role} file needs a benchmark report with a valid run label.")
     for field in ("gpu", "torch", "cuda"):
@@ -340,7 +347,10 @@ def slowdown_counters():
 
 class ShortMonitor:
     # NVML hardware slowdown, software/hardware thermal slowdown and power brake.
-    STOP_REASONS = 0x08 | 0x20 | 0x40 | 0x80
+    STOP_FLAGS = {
+        0x08: "hardware_slowdown", 0x20: "software_thermal_slowdown",
+        0x40: "hardware_thermal_slowdown", 0x80: "hardware_power_brake",
+    }
 
     def __init__(self, sample):
         self.sample = sample
@@ -349,14 +359,62 @@ class ShortMonitor:
         self.peak_c = self.peak_w = self.count = 0
         self.latest = ()
         self.last_read = 0
+        self.last_sample = None
+        self.position = ("monitor_setup", None, None)
+        self.failure = None
+        self.changed_counters = []
+        self.setup = None
+        self.completed_modes = {}
+
+    def record_setup(self, report):
+        # A stopped run may only have the initial driver reading.
+        try:
+            _, driver = gpu_snapshot(report, "Short", "telemetry_before")
+        except (ValueError, csv.Error):
+            driver = None
+        fields = ("shape", "seed", "rounds", "warmups_by_mode", "samples_per_round_by_mode",
+                  "tf32", "reduced_precision_reductions", "torch", "cuda")
+        self.setup = {key: report[key] for key in fields}
+        self.setup["driver_before"] = driver
+
+    def fail(self, reason, message):
+        if self.failure is None:
+            self.failure = (reason, self.position)
+        raise RuntimeError(message)
+
+    def diagnostic(self, label):
+        # Do not copy exceptions, paths, device identifiers or raw telemetry strings.
+        reason, (phase, mode, current_round) = self.failure or ("benchmark_error", self.position)
+        return {
+            "status": "stopped", "label": label, "reason": reason,
+            "phase": phase, "mode": mode, "round": current_round,
+            "last_sample": self.last_sample, "samples": self.count,
+            "peak_c": self.peak_c if self.count else None,
+            "peak_w": self.peak_w if self.count else None,
+            "changed_counters": self.changed_counters,
+            "setup": self.setup,
+            "completed_modes": self.completed_modes,
+        }
 
     def poll(self):
-        ac, temp, watts, usage, reasons = self.sample()
-        if not ac or temp >= 60 or reasons & self.STOP_REASONS:
-            raise RuntimeError(f"Short run stopped (AC={ac}, {temp} C, clock flags {reasons:#x}).")
+        try:
+            ac, temp, watts, usage, reasons = self.sample()
+        except Exception:
+            if self.failure is None:
+                self.failure = ("sensor_error", self.position)
+            raise
+        triggers = [name for bit, name in self.STOP_FLAGS.items() if reasons & bit]
+        if not ac:
+            triggers.append("ac_lost")
+        if temp >= 60:
+            triggers.append("temperature_limit")
+        self.last_sample = dict(ac=ac, temp_c=temp, power_w=watts, gpu_percent=usage,
+                                clock_flags=hex(reasons), triggers=triggers)
         self.peak_c = max(self.peak_c, temp)
         self.peak_w = max(self.peak_w, watts)
         self.count += 1
+        if triggers:
+            self.fail("sensor_stop", f"Short run stopped ({', '.join(triggers)}, {temp} C, clock flags {reasons:#x}).")
         self.last_read = time.monotonic()
         self.latest = (*self.latest[-7:], (self.last_read, temp, watts, usage))
 
@@ -371,7 +429,7 @@ class ShortMonitor:
         if self.error is not None:
             raise RuntimeError(f"Monitoring stopped: {self.error}") from self.error
         if time.monotonic() - self.last_read > 2:
-            raise RuntimeError("GPU telemetry is stale.")
+            self.fail("stale_telemetry", "GPU telemetry is stale.")
 
     def cool(self):
         start = time.monotonic()
@@ -383,16 +441,27 @@ class ShortMonitor:
                     and statistics.mean(u for _, _, _, u in recent) <= 20):
                 return
             time.sleep(0.15)
-        raise RuntimeError("GPU did not cool or background load remained high.")
+        self.fail("cooldown_timeout", "GPU did not cool or background load remained high.")
+
+    def read_counters(self):
+        try:
+            return slowdown_counters()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            if self.failure is None:
+                self.failure = ("counter_error", self.position)
+            raise
 
     def check_counters(self):
-        if slowdown_counters() != self.before:
-            raise RuntimeError("A thermal or power brake counter changed.")
         self.check()
+        counters = self.read_counters()
+        self.check()
+        self.changed_counters = [name for name in self.before if self.before[name] != counters[name]]
+        if self.changed_counters:
+            self.fail("counter_change", f"Slowdown counters changed: {', '.join(self.changed_counters)}.")
 
     @contextmanager
     def active(self):
-        self.before = slowdown_counters()
+        self.before = self.read_counters()
         self.poll()
         worker = threading.Thread(target=self.watch, daemon=True)
         worker.start()
@@ -406,19 +475,37 @@ class ShortMonitor:
         self.check()
 
 
-def run_benchmark(run_label, output, *, short=False):
+def save_report(path, report):
+    text = json.dumps(report, indent=2, allow_nan=False)
+    with path.open("x", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def run_benchmark(run_label, output, *, short=False, stopped_path=None):
     if short:
         with windows_sensors() as sample:
             monitor = ShortMonitor(sample)
-            with monitor.active():
-                report = measure(run_label, monitor)
+            try:
+                with monitor.active():
+                    monitor.position = ("benchmark_setup", None, None)
+                    report = measure(run_label, monitor)
+                    monitor.position = ("final_checks", None, None)
+            except (Exception, KeyboardInterrupt) as stopped:
+                if isinstance(stopped, KeyboardInterrupt) and monitor.failure is None:
+                    monitor.failure = ("interrupted", monitor.position)
+                if stopped_path is not None:
+                    try:
+                        save_report(stopped_path, monitor.diagnostic(run_label))
+                        print(f"Saved stopped-run diagnostic to {stopped_path}", file=sys.stderr)
+                    except (OSError, ValueError, TypeError) as error:
+                        print(f"Could not save stopped-run diagnostic: {error}", file=sys.stderr)
+                raise
             report["monitor"] = dict(samples=monitor.count, peak_c=monitor.peak_c,
                                      peak_w=monitor.peak_w, stop_c=60)
     else:
         report = measure(run_label)
     # Never leave a success report when a guard or final check failed.
-    with output.open("x", encoding="utf-8") as handle:
-        json.dump(report, handle, indent=2, allow_nan=False)
+    save_report(output, report)
     print(f"Saved {output}", flush=True)
 
 
@@ -459,6 +546,7 @@ def measure(run_label, monitor=None):
         for key in ("warmups", "samples_per_round"):
             del report[key]
             report[key + "_by_mode"] = SHORT_COUNTS
+        monitor.record_setup(report)
 
     for label, dtype, tolerance in [
         ("fp16", torch.float16, 0.005),
@@ -466,6 +554,7 @@ def measure(run_label, monitor=None):
         ("fp32_control", torch.float32, 0.0001),
     ]:
         if monitor:
+            monitor.position = ("mode_setup", label, None)
             monitor.check()
             warmups = samples = SHORT_COUNTS[label]
         torch.manual_seed(1234)
@@ -484,7 +573,9 @@ def measure(run_label, monitor=None):
         round_results, timings = [], []
         for round_index in range(rounds):
             if monitor:
+                monitor.position = ("cooling", label, round_index + 1)
                 monitor.cool()
+                monitor.position = ("warmup", label, round_index + 1)
             for _ in range(warmups):
                 if monitor:
                     monitor.check()
@@ -493,6 +584,8 @@ def measure(run_label, monitor=None):
             milliseconds = []
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
+            if monitor:
+                monitor.position = ("timing", label, round_index + 1)
             for _ in range(samples):
                 if monitor:
                     monitor.check()
@@ -502,6 +595,7 @@ def measure(run_label, monitor=None):
                 end.synchronize()
                 milliseconds.append(start.elapsed_time(end))
             if monitor:
+                monitor.position = ("counter_check", label, round_index + 1)
                 monitor.check_counters()
             timings.append(milliseconds)
             median_ms = statistics.median(milliseconds)
@@ -509,6 +603,9 @@ def measure(run_label, monitor=None):
             round_results.append({"median_ms": median_ms, "tflops": tflops})
             print(f"{label} round {round_index + 1}: {tflops:.2f} TFLOPS", flush=True)
 
+        if monitor:
+            monitor.position = ("numerical_check", label, None)
+            monitor.check()
         if not torch.isfinite(c).all().item():
             raise RuntimeError(f"{label}: non-finite large-GEMM output")
         sample_bytes = c[:64, :64].float().cpu().contiguous().numpy().tobytes()
@@ -521,9 +618,15 @@ def measure(run_label, monitor=None):
             "large_gemm_finite": True,
             "output_sample_sha256": hashlib.sha256(sample_bytes).hexdigest(),
         }
+        if monitor:
+            read_mode(report["modes"][label], rounds, report["shape"], label, samples)
+            monitor.check()
+            monitor.completed_modes[label] = report["modes"][label]
         del a, b, c
         torch.cuda.empty_cache()
 
+    if monitor:
+        monitor.position = ("final_telemetry", None, None)
     report["telemetry_after"] = telemetry()
     return report
 
@@ -534,6 +637,8 @@ def main():
     parser.add_argument("--output", type=Path, help="Write a new raw benchmark report.")
     parser.add_argument("--short", action="store_true",
                         help="Use short Windows rounds with AC, cooling and slowdown checks.")
+    parser.add_argument("--save-stopped", action="store_true",
+                        help="Keep a separate .stopped.json diagnostic if a monitored short run stops.")
     parser.add_argument(
         "--compare", type=Path, nargs=2, metavar=("BASELINE", "CANDIDATE"),
         help="Compare two raw benchmark reports using only the Python standard library.",
@@ -543,6 +648,8 @@ def main():
         help="Show medians, round ranges and timing coverage for --compare.",
     )
     args = parser.parse_args()
+    if args.save_stopped and not args.short:
+        parser.error("--save-stopped requires --short.")
     if args.table and args.compare is None:
         parser.error("--table requires --compare BASELINE CANDIDATE.")
     if args.compare is not None:
@@ -559,11 +666,18 @@ def main():
 
     if args.label is None or args.output is None:
         parser.error("A new benchmark requires --label and --output.")
+    if not args.output.parent.is_dir():
+        parser.error("Output directory is missing or inaccessible. Create it before starting a benchmark.")
     if args.output.exists():
         parser.error("Output already exists. Choose a new filename.")
+    stopped_path = None
+    if args.save_stopped:
+        stopped_path = args.output.with_name(args.output.stem + ".stopped.json")
+        if stopped_path.exists():
+            parser.error("Stopped-run diagnostic already exists. Choose a new filename.")
     try:
-        run_benchmark(args.label, args.output, short=args.short)
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        run_benchmark(args.label, args.output, short=args.short, stopped_path=stopped_path)
+    except (OSError, RuntimeError, ValueError, AssertionError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Benchmark stopped: {error}\n")
 
 

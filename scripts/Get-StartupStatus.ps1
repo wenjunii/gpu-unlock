@@ -79,6 +79,59 @@ function Get-BootEventNumber($Event,[string]$Field) {
     return $null
 }
 
+function Get-PcrMismatch($Event) {
+    $index=Get-BootEventNumber $Event 'MismatchedPcr'
+    $expected=Get-BootEventNumber $Event 'ExpectedEventsCount'
+    $observed=Get-BootEventNumber $Event 'ObservedEventsCount'
+    if($null -eq $index -or $index -gt 23 -or $null -eq $expected -or $null -eq $observed) {
+        return $null
+    }
+    return [ordered]@{
+        index=$index
+        expected_events=$expected
+        observed_events=$observed
+    }
+}
+
+function Get-BitLockerBootHistory([datetime]$StartUtc,[object[]]$BootEvents) {
+    $events=@($BootEvents | Where-Object {
+        $_.TimeCreated -is [datetime] -and $_.TimeCreated.ToUniversalTime() -ge $StartUtc
+    } | Sort-Object { $_.TimeCreated.ToUniversalTime() } -Descending)
+    $tpm=@($events | Where-Object Id -eq 24711)
+    $recovery=@($events | Where-Object Id -eq 24652)
+    $mismatches=@($events | Where-Object { $_.Id -in 24706,24707 })
+    $history=[ordered]@{
+        window_start_utc=$StartUtc.ToString('o')
+        tpm_v2_starts=$tpm.Count
+        recovery_password_starts=$recovery.Count
+        latest_tpm_v2_start_utc=$null
+        latest_recovery_password_start_utc=$null
+        tpm_v2_starts_after_latest_recovery=$null
+        pcr_mismatch_events=$mismatches.Count
+        latest_pcr_mismatch_utc=$null
+        latest_pcr_mismatch=$null
+    }
+    if($tpm.Count) {
+        $history.latest_tpm_v2_start_utc=$tpm[0].TimeCreated.ToUniversalTime().ToString('o')
+    }
+    if($recovery.Count) {
+        $latest=$recovery[0].TimeCreated.ToUniversalTime()
+        $history.latest_recovery_password_start_utc=$latest.ToString('o')
+        $history.tpm_v2_starts_after_latest_recovery=@($tpm | Where-Object {
+            $_.TimeCreated.ToUniversalTime() -gt $latest
+        }).Count
+    }
+    # A mismatch log entry alone does not identify a recovery or a boot path.
+    if($mismatches.Count) {
+        $latest=$mismatches[0].TimeCreated.ToUniversalTime()
+        $history.latest_pcr_mismatch_utc=$latest.ToString('o')
+        if($mismatches.Count -eq 1 -or $mismatches[1].TimeCreated.ToUniversalTime() -lt $latest) {
+            $history.latest_pcr_mismatch=Get-PcrMismatch $mismatches[0]
+        }
+    }
+    return $history
+}
+
 function Get-CurrentBootStatus([datetime]$StartedUtc,[object[]]$BootEvents) {
     $windowEnd=$StartedUtc.AddMinutes(1)
     $matchingEvents=@(foreach($event in $BootEvents) {
@@ -101,17 +154,7 @@ function Get-CurrentBootStatus([datetime]$StartedUtc,[object[]]$BootEvents) {
     }
     $mismatches=@($matchingEvents | Where-Object { $_.Id -in 24706,24707 })
     if($mismatches.Count -eq 1) {
-        $event=$mismatches[0]
-        $index=Get-BootEventNumber $event 'MismatchedPcr'
-        $expected=Get-BootEventNumber $event 'ExpectedEventsCount'
-        $observed=Get-BootEventNumber $event 'ObservedEventsCount'
-        if($null -ne $index -and $index -le 23 -and $null -ne $expected -and $null -ne $observed) {
-            $status.pcr_mismatch=[ordered]@{
-                index=$index
-                expected_events=$expected
-                observed_events=$observed
-            }
-        }
+        $status.pcr_mismatch=Get-PcrMismatch $mismatches[0]
     }
     $protectors=@($matchingEvents | Where-Object { $_.Id -in 24711,24652 })
     if($protectors.Count -ne 1) { return $status }
@@ -196,24 +239,7 @@ try {
     }
 }
 if($taskBootHistoryAvailable) {
-    $taskHistoryEvents=@($taskBootEvents | Where-Object {
-        $_.TimeCreated -is [datetime] -and $_.TimeCreated.ToUniversalTime() -ge $taskHistoryStart
-    })
-    $taskTpmStarts=@($taskHistoryEvents | Where-Object Id -eq 24711 | Sort-Object TimeCreated -Descending)
-    $taskRecoveryStarts=@($taskHistoryEvents | Where-Object Id -eq 24652 | Sort-Object TimeCreated -Descending)
-    $taskBootHistory=[ordered]@{
-        window_start_utc=$taskHistoryStart.ToString('o')
-        tpm_v2_starts=$taskTpmStarts.Count
-        recovery_password_starts=$taskRecoveryStarts.Count
-        latest_tpm_v2_start_utc=$null
-        latest_recovery_password_start_utc=$null
-    }
-    if($taskTpmStarts.Count) {
-        $taskBootHistory.latest_tpm_v2_start_utc=$taskTpmStarts[0].TimeCreated.ToUniversalTime().ToString('o')
-    }
-    if($taskRecoveryStarts.Count) {
-        $taskBootHistory.latest_recovery_password_start_utc=$taskRecoveryStarts[0].TimeCreated.ToUniversalTime().ToString('o')
-    }
+    $taskBootHistory=Get-BitLockerBootHistory $taskHistoryStart $taskBootEvents
 }
 
 $taskCurrentBoot=$null

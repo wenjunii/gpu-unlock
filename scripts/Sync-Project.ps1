@@ -75,7 +75,7 @@ try {
     if($taskBehind -gt 0) {
         $taskIncomingRange=$taskHeadCommit+'..'+$taskFetchedCommit
         $taskIncomingPaths=@(Invoke-ProjectGit -GitArguments @('log','-m','--no-renames','--format=','--name-only',$taskIncomingRange))
-        if(@($taskIncomingPaths | Where-Object {$_ -match '^(scripts/|\.github/|AGENTS\.md$|public-files\.json$|\.gitignore$|\.gitattributes$|docs/MAINTENANCE\.md$)'}).Count) {
+        if(@($taskIncomingPaths | Where-Object {$_ -match '^(scripts/|tests/|\.github/|AGENTS\.md$|public-files\.json$|\.gitignore$|\.gitattributes$|docs/MAINTENANCE\.md$)'}).Count) {
             # A PR merge can diff against an older parent even when every
             # incoming commit has the exact files already checked out here.
             $taskHeadTree=Get-ProjectTreeId $taskHeadCommit

@@ -240,5 +240,11 @@ if($taskOn.Count -ne 1 -or @($taskRootKeys | Select-Object -Unique).Count -ne $t
 $taskEvents=@(for($taskIndex=$taskOn[0]+1;$taskIndex -lt $taskLines.Count;$taskIndex++) { $taskLine=$taskLines[$taskIndex]; if($taskLine -match '^\S'){break}; if($taskLine.Trim() -and $taskLine.Trim() -notmatch '^#'){$taskLine.Trim()} })
 if($taskEvents.Count -ne 1 -or $taskEvents[0] -cne 'workflow_dispatch:') { throw 'Actions must remain manual-only.' }
 $taskPython=Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if($taskPython -and $null -eq $taskBlobIds) { & $taskPython.Source -c 'import ast,pathlib,sys; ast.parse(pathlib.Path(sys.argv[1]).read_bytes())' (Join-Path $taskRoot 'scripts/Benchmark-Tensor.py'); if($LASTEXITCODE -ne 0) { throw 'Python source failed syntax validation.' } }
+if($taskPython -and $null -eq $taskBlobIds) {
+    foreach($taskRel in $taskAllowed) {
+        if(-not $taskRel.EndsWith('.py')) { continue }
+        & $taskPython.Source -I -B -c 'import ast,pathlib,sys; ast.parse(pathlib.Path(sys.argv[1]).read_bytes())' (Join-Path $taskRoot $taskRel)
+        if($LASTEXITCODE -ne 0) { throw ('Python source failed syntax validation: '+$taskRel) }
+    }
+}
 Write-Output ('Validated '+@($taskAllowed).Count+' public files in the '+$taskLocation+'; private workspace excluded; Actions manual-only.')

@@ -60,8 +60,8 @@ The loader still reports a **scrubber timeout** and proceeds. Its remaining tran
 
 | Script | Purpose |
 | --- | --- |
-| `Get-StartupStatus.ps1` | Read GPU inventory, driver comparison, BitLocker input time and TPM mismatch counts |
-| `Benchmark-Tensor.py` | Run a CUDA matrix benchmark or compare saved reports offline |
+| `Get-StartupStatus.ps1` | Check GPU and driver details, recent TPM starts after recovery, and PCR mismatch events |
+| `Benchmark-Tensor.py` | Run a CUDA matrix benchmark, save optional stop diagnostics, or compare saved reports offline |
 | `Export-Results.ps1` | Export the protected baseline or print a separate short comparison for review |
 | `Validate-PublicProject.ps1` | Check publication paths, privacy, source syntax, benchmark values and manual-only Actions |
 | `Cleanup-Project.ps1` | Recycle exact, verified scratch files from the private cleanup manifest |
@@ -87,7 +87,9 @@ The PowerShell tools support Windows PowerShell 5.1 and PowerShell 7. In `curren
 
 The same section reports `bitlocker_input_ms` and `pcr_mismatch` when the matching events are available. The mismatch contains only the PCR index and expected and observed event counts. These independent fields can be `null`. A recovery event alone cannot tell you whether the GPU unlock ran.
 
-The `bitlocker_boot_history` section counts recorded TPM v2 and recovery-password startups over 14 days by default. Use `-BootHistoryDays` to change the window. A count of zero with a `null` timestamp means the log had no matching event in that window. If the history query fails, the entire section is `null` and `notes` explains why. Use throughput and firmware evidence to verify the tensor unlock.
+The `bitlocker_boot_history` section counts recorded TPM v2 and recovery-password startups over 14 days by default. Use `-BootHistoryDays` to change the window. If the history query fails, the entire section is `null` and `notes` explains why.
+
+After a recovery prompt, check `tpm_v2_starts_after_latest_recovery`. A positive value means Windows recorded that many later TPM starts. Zero means none followed the latest recovery in the log. A value of `null` means the window contains no recovery-password start. The history also counts PCR mismatch events separately and reports the latest readable details when unambiguous. See [how to interpret the events](docs/RECOVERY.md).
 
 Use `gpu_inventory` to match an upstream report to your hardware. It lists each NVIDIA GPU's name, PCI vendor and device ID, total VRAM in MiB, driver version, and active display state. The GP76's RTX 3080 Ti Laptop reports `10de:2420` and `16384` MiB. Check the laptop model and tested boot configuration as well when reading compatibility reports.
 
@@ -99,10 +101,20 @@ This command runs a GPU workload. Use an existing CUDA-enabled PyTorch environme
 
 ```powershell
 New-Item -ItemType Directory -Force .\.local\results | Out-Null
-python .\scripts\Benchmark-Tensor.py --short --label current --output .\.local\results\short.json
+python .\scripts\Benchmark-Tensor.py --short --save-stopped --label current --output .\.local\results\short.json
 ```
 
 Short mode waits for cooling before each round and stops at 60°C, on loss of AC, on a thermal or hardware slowdown or power brake signal, or if monitoring fails. These are conservative test limits for this laptop. A stop leaves no completed report. Investigate repeated warnings before retrying. Omitting `--short` selects the original longer workload without the short-mode monitor. [Method and stop conditions](docs/RESULTS.md).
+
+With `--save-stopped`, a stop during monitoring writes a separate private `short.stopped.json` beside the requested output. The command still exits with an error. Only fully checked modes appear in `completed_modes`. Both `--compare` and `Export-Results.ps1` reject stopped runs. Omit the flag to leave no file on a stop.
+
+Use a fresh output name for each attempt. The script checks that the directory exists and that neither requested file already exists before starting GPU work. If a run stops, inspect the diagnostic offline with PowerShell.
+
+```powershell
+$stop = Get-Content -LiteralPath .\.local\results\short.stopped.json -Raw | ConvertFrom-Json
+$stop | Select-Object reason, phase, mode, round, peak_c, peak_w, changed_counters
+$stop.last_sample | Select-Object temp_c, power_w, gpu_percent, ac, triggers
+```
 
 ### Compare saved benchmark reports
 
@@ -127,6 +139,8 @@ Use **F11 -> Windows Boot Manager** for stock startup if the custom entry fails;
 The ignored `test-v2.1.11/` directory contains the operational helpers, verified EFI/BCD backup, original USB-data backup, signed/unsigned boot kits, raw logs, and detailed private records. The public repository excludes these files, all signing certificates/keys, firmware binaries, machine identifiers and personal USB contents. A public clone alone cannot recreate the installed boot chain.
 
 ## Cleanup and regular sync
+
+Run the [offline regression tests](docs/MAINTENANCE.md#offline-regression-tests) after changes to the benchmark or startup parser. They use simulated hardware and sample Windows events.
 
 Completed disposable task artifacts are cleaned automatically after verification, preferably to the Recycle Bin. Active tools, source, reference inputs, user outputs, shared models and recovery backups are preserved. New scratch cleanup is limited to exact verified files in `.local/tmp/`; see [maintenance](docs/MAINTENANCE.md) and [AGENTS.md](AGENTS.md).
 

@@ -12,6 +12,10 @@ Run `.\scripts\Get-StartupStatus.ps1` from the project directory. The `current_b
 
 The `bitlocker_boot_history` section counts recorded startups and gives the most recent time for each protector. It uses a 14-day window by default. A recovery screen that was dismissed before Windows started may leave no recovery-password startup record. The `bitlocker_protection` field comes from a live query that requires Administrator access.
 
+Use `tpm_v2_starts_after_latest_recovery` to check whether Windows has since recorded a TPM startup. The count includes only TPM events strictly later than the newest recovery-password event in the window. It is zero if none followed, and `null` if there was no recovery event to count from. This history cannot predict the next boot.
+
+`pcr_mismatch_events` counts individual mismatch records independently of startup counts. `latest_pcr_mismatch_utc` gives the most recent event time. If two events share that time or the newest record has missing or invalid fields, `latest_pcr_mismatch` stays `null`. The diagnostic never substitutes an older mismatch or includes the raw event XML.
+
 ### When a startup path changes
 
 This laptop prompted for recovery when switching to stock and again when returning to the normal unlocker path. PCR 2 showed a different count of measured startup events in each direction. BitLocker subsequently recorded resealing to the TPM. Secure Boot and BitLocker protection were on after both boots. A changed count alone cannot identify the responsible component or predict the next startup.

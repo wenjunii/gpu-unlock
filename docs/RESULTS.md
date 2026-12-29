@@ -26,6 +26,16 @@ On Windows, `--short` samples AC status and NVML about every 40 ms. Before each 
 
 The monitor stops at 60°C, on loss of AC, on hardware or thermal slowdown and power brake signals, on a change to the corresponding thermal or brake counters, or on stale or missing telemetry. It cannot interrupt an operation already submitted to the GPU. These checks do not enforce a wattage limit. The long mode retains its original workload.
 
+### Reading a stopped run
+
+For a new short test, `--save-stopped` enables a separate `.stopped.json` file if a monitored run fails. This option has no effect on the workload or temperature threshold. A failure before the monitor is available, an interrupted process, or an unwritable destination can leave no diagnostic.
+
+- `phase`, `mode` and `round` locate the stop. A round number starts at one and is absent outside a round.
+- `last_sample` includes the last available reading, even when it triggered the stop. Check `triggers` for all simultaneous signals. When the sensor fails or telemetry goes stale, the last reading can predate the failure. `changed_counters` names any detected thermal or power brake counter changes.
+- `setup` records the workload and runtime once available. `driver_before` is the initial reading only. `completed_modes` preserves timings and numerical checks for modes that finished before the stop. A final monitor failure can leave all three modes here.
+
+Keep these diagnostics private. Even a file with three completed modes has `status` set to `stopped` and cannot be used as a completed benchmark or a protected result. The historical December stock data came from a separate test procedure.
+
 ## November 8, 2026 baseline on driver 621.14
 
 - Existing PyTorch 2.5.1+cu121 environment with the installed NVIDIA driver.
