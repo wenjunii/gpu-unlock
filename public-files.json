@@ -15,5 +15,7 @@
   "scripts/Export-Results.ps1",
   "scripts/Get-StartupStatus.ps1",
   "scripts/Sync-Project.ps1",
-  "scripts/Validate-PublicProject.ps1"
+  "scripts/Validate-PublicProject.ps1",
+  "tests/Test-StartupStatus.ps1",
+  "tests/test_benchmark.py"
 ]

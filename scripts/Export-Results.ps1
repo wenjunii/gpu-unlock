@@ -6,6 +6,12 @@ param(
 $ErrorActionPreference='Stop'
 $taskRoot=Split-Path $PSScriptRoot -Parent
 
+function Assert-ExportableRun($Report) {
+    if($Report.status -eq 'stopped') {
+        throw 'Stopped-run diagnostics are private and cannot be exported.'
+    }
+}
+
 # A short comparison is a separate, manually reviewed observation. Only emit
 # numeric summaries. Never follow embedded paths or replace the protected run.
 function Get-ShortNumber($Value) {
@@ -31,6 +37,7 @@ function Get-ShortMedian($Mode,[int]$Count) {
 
 if($PSCmdlet.ParameterSetName -eq 'Short') {
     $short=Get-Content -LiteralPath $ShortComparisonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-ExportableRun $short
     if($short -isnot [pscustomobject] -or $short.driver -isnot [string] -or
         $short.driver -cnotmatch '\A[0-9]{3}\.[0-9]{2}\z' -or
         $short.fp16_hash_match -isnot [bool] -or -not $short.fp16_hash_match -or
@@ -66,6 +73,7 @@ if(-not $PSBoundParameters.ContainsKey('LocalReportPath')) {
 }
 if(-not (Test-Path -LiteralPath $LocalReportPath -PathType Leaf)) { Write-Output 'No private final report; retained the published aggregate.'; return }
 $taskReport=Get-Content -LiteralPath $LocalReportPath -Raw | ConvertFrom-Json
+Assert-ExportableRun $taskReport
 if($taskReport.State -isnot [string] -or $taskReport.State -ne 'Complete') { throw 'Only a completed protected-startup report may be exported.' }
 $taskRestart=$taskReport.ProtectedRestart
 $taskSecurity=$taskReport.Security

@@ -9,6 +9,10 @@
 !/scripts/
 !/scripts/*.ps1
 !/scripts/Benchmark-Tensor.py
+!/tests/
+/tests/*
+!/tests/test_benchmark.py
+!/tests/Test-StartupStatus.ps1
 !/docs/
 !/docs/*.md
 !/docs/results.json

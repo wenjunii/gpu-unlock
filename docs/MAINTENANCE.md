@@ -33,7 +33,21 @@ The December test has a complete unlocked run and a partial stock run. To review
 
 This optional mode prints a Markdown table. It accepts the reviewed short-test summary with three round rates per mode, checked timing counts, the FP16 hash-match flag and peak readings. It verifies the medians and FP16 gain. It cannot authenticate the original runs, so check the source timings and boot evidence privately before publication. The input is a separate summary, distinct from either a raw benchmark report or the JSON from `--compare`.
 
-Only the driver, selected numeric results and fixed labels reach the table. Review the output before adding it to the results notes. Daily sync never selects this mode. The protected aggregate stays unchanged.
+Only the driver, selected numeric results and fixed labels reach the table. Review the output before adding it to the results notes. Daily sync never selects this mode. The protected aggregate stays unchanged. A `.stopped.json` diagnostic is ineligible for either export.
+
+## Offline regression tests
+
+Run these commands from a trusted working copy after editing the benchmark or startup diagnostic.
+
+```powershell
+python -B -m unittest discover -s tests -v
+powershell -NoProfile -NonInteractive -File .\tests\Test-StartupStatus.ps1
+pwsh -NoProfile -NonInteractive -File .\tests\Test-StartupStatus.ps1
+```
+
+The Python suite uses the standard library, simulated CUDA calls and in-memory reports. The PowerShell suite checks the same synthetic startup records under Windows PowerShell 5.1 and PowerShell 7. The tests require no private reports, GPU access, event log reads or Administrator rights. Local validation checks test source syntax without running the tests. Incoming test changes require the same review as changes to scripts.
+
+## Sync safeguards
 
 Without `-Push`, sync is an offline, read-only preview. `-RefreshResults` requires `-Push`. A real run holds a per-project lock, validates local files, and fetches `main` and the review branch in one request. It checks both branches and accepts any permitted fast-forward before refreshing results or processing registered scratch cleanup. A clean checkout can fast-forward documentation changes after every incoming commit passes the current validator. Changes to scripts, workflows, or publication and maintenance rules in the incoming history require manual review. A pull-request merge can fast-forward when every incoming tree matches the checked-out files exactly and passes validation. The run also stops on diverged history, unfinished Git operations, an unexpected Git root, or a fetch or push URL outside the public destination.
 
