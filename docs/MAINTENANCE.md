@@ -23,6 +23,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Validate-PublicPro
 
 Export requires a completed protected restart, Boolean verification flags and matched finite benchmark measurements. The shared result validator checks field types and the arithmetic behind each gain. The exporter validates the full candidate before an atomic replacement of `docs/results.json`. Formatting-only differences and candidates older than the published verification time skip the write. Public clones can validate the published aggregate on its own.
 
+### Review a short follow-up separately
+
+The December test has a complete unlocked run and a partial stock run. To review an existing private summary in that format, run the following command locally.
+
+```powershell
+.\scripts\Export-Results.ps1 -ShortComparisonPath .\.local\results\comparison.json
+```
+
+This optional mode prints a Markdown table. It accepts the reviewed short-test summary with three round rates per mode, checked timing counts, the FP16 hash-match flag and peak readings. It verifies the medians and FP16 gain. It cannot authenticate the original runs, so check the source timings and boot evidence privately before publication. The input is a separate summary, distinct from either a raw benchmark report or the JSON from `--compare`.
+
+Only the driver, selected numeric results and fixed labels reach the table. Review the output before adding it to the results notes. Daily sync never selects this mode. The protected aggregate stays unchanged.
+
 Without `-Push`, sync is an offline, read-only preview. `-RefreshResults` requires `-Push`. A real run holds a per-project lock, validates local files, and fetches `main` and the review branch in one request. It checks both branches and accepts any permitted fast-forward before refreshing results or processing registered scratch cleanup. A clean checkout can fast-forward documentation changes after every incoming commit passes the current validator. Changes to scripts, workflows, or publication and maintenance rules in the incoming history require manual review. A pull-request merge can fast-forward when every incoming tree matches the checked-out files exactly and passes validation. The run also stops on diverged history, unfinished Git operations, an unexpected Git root, or a fetch or push URL outside the public destination.
 
 Sync checks the staged blobs before committing and validates each unpublished commit before pushing the validated tip. This scan covers files that were added and later removed on the local branch. Git objects under public paths must be regular files. Nested result fields are also allowlisted.

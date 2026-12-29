@@ -67,6 +67,18 @@ function Get-BenchmarkReference([string]$Path,[object[]]$GpuInventory) {
     }
 }
 
+function Get-BootEventNumber($Event,[string]$Field) {
+    # Limit output to expected integer fields. Never serialize the event XML.
+    try {
+        $xml=[xml]$Event.ToXml()
+        $matchesForField=@($xml.Event.EventData.Data | Where-Object { $_.Name -ceq $Field })
+        if($matchesForField.Count -ne 1) { return $null }
+        $text=$matchesForField[0].'#text'
+        if($text -cmatch '^[0-9]{1,10}$') { return [long]$text }
+    } catch { return $null }
+    return $null
+}
+
 function Get-CurrentBootStatus([datetime]$StartedUtc,[object[]]$BootEvents) {
     $windowEnd=$StartedUtc.AddMinutes(1)
     $matchingEvents=@(foreach($event in $BootEvents) {
@@ -80,10 +92,31 @@ function Get-CurrentBootStatus([datetime]$StartedUtc,[object[]]$BootEvents) {
         bitlocker_protector=$null
         bitlocker_event_id=$null
         bitlocker_event_utc=$null
+        bitlocker_input_ms=$null
+        pcr_mismatch=$null
     }
-    if($matchingEvents.Count -ne 1) { return $status }
+    $inputEvents=@($matchingEvents | Where-Object Id -eq 32)
+    if($inputEvents.Count -eq 1) {
+        $status.bitlocker_input_ms=Get-BootEventNumber $inputEvents[0] 'BitlockerUserInputTime'
+    }
+    $mismatches=@($matchingEvents | Where-Object { $_.Id -in 24706,24707 })
+    if($mismatches.Count -eq 1) {
+        $event=$mismatches[0]
+        $index=Get-BootEventNumber $event 'MismatchedPcr'
+        $expected=Get-BootEventNumber $event 'ExpectedEventsCount'
+        $observed=Get-BootEventNumber $event 'ObservedEventsCount'
+        if($null -ne $index -and $index -le 23 -and $null -ne $expected -and $null -ne $observed) {
+            $status.pcr_mismatch=[ordered]@{
+                index=$index
+                expected_events=$expected
+                observed_events=$observed
+            }
+        }
+    }
+    $protectors=@($matchingEvents | Where-Object { $_.Id -in 24711,24652 })
+    if($protectors.Count -ne 1) { return $status }
 
-    $matchedEvent=$matchingEvents[0]
+    $matchedEvent=$protectors[0]
     switch($matchedEvent.Id) {
         24711 { $status.bitlocker_protector='tpm_v2' }
         24652 { $status.bitlocker_protector='recovery_password' }
@@ -152,8 +185,9 @@ try {
     $taskBootEvents=@(Get-WinEvent -FilterHashtable @{
         LogName='System'
         ProviderName='Microsoft-Windows-BitLocker-Driver'
-        Id=24711,24652
-        StartTime=$taskEventStart
+        Id=24711,24652,24706,24707
+        # Get-WinEvent expects local filter times. Compare returned events in UTC.
+        StartTime=$taskEventStart.ToLocalTime()
     } -ErrorAction Stop)
 } catch {
     if($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
@@ -184,7 +218,21 @@ if($taskBootHistoryAvailable) {
 
 $taskCurrentBoot=$null
 if($taskStartedUtc) {
-    $taskCurrentBoot=Get-CurrentBootStatus $taskStartedUtc $taskBootEvents
+    $taskInputEvents=@()
+    try {
+        $taskInputEvents=@(Get-WinEvent -FilterHashtable @{
+            LogName='System'
+            ProviderName='Microsoft-Windows-Kernel-Boot'
+            Id=32
+            StartTime=$taskStartedUtc.ToLocalTime()
+            EndTime=$taskStartedUtc.AddMinutes(1).ToLocalTime()
+        } -ErrorAction Stop)
+    } catch {
+        if($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
+            $taskNotes.Add('BitLocker input timing unavailable.')
+        }
+    }
+    $taskCurrentBoot=Get-CurrentBootStatus $taskStartedUtc ($taskBootEvents+$taskInputEvents)
     if($taskBootHistoryAvailable -and $null -eq $taskCurrentBoot.bitlocker_protector) {
         $taskNotes.Add('A BitLocker protector event could not be uniquely matched to the current Windows boot.')
     }
