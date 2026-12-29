@@ -19,8 +19,12 @@ foreach($taskUrl in ($taskFetchUrls+$taskPushUrls)) {
     if(($taskUrl.TrimEnd('/') -replace '\.git$','') -ine 'https://github.com/WenjunII/gpu-unlock') { throw 'Unexpected public fetch or push URL.' }
 }
 if($RefreshResults -and -not $Push) { throw '-RefreshResults requires -Push; preview does not write files.' }
-& (Join-Path $PSScriptRoot 'Validate-PublicProject.ps1')
-if(-not $Push) { Invoke-ProjectGit -GitArguments @('status','--short'); Write-Output 'Preview only; no cleanup, refresh, fetch, commit or push.'; return }
+if(-not $Push) {
+    & (Join-Path $PSScriptRoot 'Validate-PublicProject.ps1')
+    Invoke-ProjectGit -GitArguments @('status','--short')
+    Write-Output 'Preview only; no cleanup, refresh, fetch, commit or push.'
+    return
+}
 $taskLocal=Join-Path $taskRoot '.local'
 if((Test-Path -LiteralPath $taskLocal) -and ((Get-Item -LiteralPath $taskLocal -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Local sync state must not traverse a link.' }
 if(-not (Test-Path -LiteralPath $taskLocal)) { New-Item -ItemType Directory -Path $taskLocal | Out-Null }
@@ -33,9 +37,7 @@ try {
         if(-not [IO.Path]::IsPathRooted($taskStatePath)) { $taskStatePath=Join-Path $taskRoot $taskStatePath }
         if(Test-Path -LiteralPath $taskStatePath) { throw 'Finish the existing Git operation before automatic sync.' }
     }
-    if($RefreshResults) { & (Join-Path $PSScriptRoot 'Export-Results.ps1') }
     & (Join-Path $PSScriptRoot 'Validate-PublicProject.ps1')
-    & (Join-Path $PSScriptRoot 'Cleanup-Project.ps1')
     $taskReviewBranch='sync/gpu-project/review'
     $taskReviewTrackingRef='refs/remotes/origin/'+$taskReviewBranch
     $taskReviewUrl='https://github.com/wenjunii/gpu-unlock/compare/main...'+$taskReviewBranch+'?expand=1'
@@ -51,8 +53,26 @@ try {
     $taskDirty=@(Invoke-ProjectGit -GitArguments @('status','--porcelain'))
     $taskCounts=((Invoke-ProjectGit -GitArguments @('rev-list','--left-right','--count',($taskHeadCommit+'...'+$taskFetchedCommit))) -join '') -split '\s+'
     $taskAhead=[int]$taskCounts[0]; $taskBehind=[int]$taskCounts[1]
+    if($taskBehind -gt 0 -and ($taskAhead -gt 0 -or $taskDirty.Count -gt 0)) {
+        throw 'Remote changes need review; no automatic rebase, reset or overwrite.'
+    }
+
+    # Check the review branch even when the working tree is clean. A review
+    # commit included in a permitted fast-forward is part of the sync base.
+    $taskSyncBase=if($taskBehind -gt 0) { $taskFetchedCommit } else { $taskHeadCommit }
+    $taskReviewCommit=$null
+    $taskComparisonCommit=$taskFetchedCommit
+    $taskReviewEntries=@(Invoke-ProjectGit -GitArguments @('for-each-ref','--format=%(refname) %(objectname)',$taskReviewTrackingRef))
+    $taskReviewEntry=$taskReviewEntries | Where-Object { $_.StartsWith($taskReviewTrackingRef+' ',[StringComparison]::Ordinal) } | Select-Object -First 1
+    if($taskReviewEntry) {
+        $taskReviewCommit=($taskReviewEntry -split ' ',2)[1]
+        $taskReviewOnlyCount=[int]((Invoke-ProjectGit -GitArguments @('rev-list','--count',($taskSyncBase+'..'+$taskReviewCommit))) -join '')
+        if($taskReviewOnlyCount) { throw 'The GitHub review branch has commits outside the sync base. Review them before publishing.' }
+        $taskPendingReviewCount=[int]((Invoke-ProjectGit -GitArguments @('rev-list','--count',($taskFetchedCommit+'..'+$taskReviewCommit))) -join '')
+        if($taskPendingReviewCount) { $taskComparisonCommit=$taskReviewCommit }
+    }
+
     if($taskBehind -gt 0) {
-        if($taskAhead -gt 0 -or $taskDirty.Count -gt 0) { throw 'Remote changes need review; no automatic rebase, reset or overwrite.' }
         $taskIncomingRange=$taskHeadCommit+'..'+$taskFetchedCommit
         $taskIncomingPaths=@(Invoke-ProjectGit -GitArguments @('log','-m','--no-renames','--format=','--name-only',$taskIncomingRange))
         if(@($taskIncomingPaths | Where-Object {$_ -match '^(scripts/|\.github/|AGENTS\.md$|public-files\.json$|\.gitignore$|\.gitattributes$|docs/MAINTENANCE\.md$)'}).Count) {
@@ -68,7 +88,6 @@ try {
             & (Join-Path $PSScriptRoot 'Validate-PublicProject.ps1') -Revision $taskCommit
         }
         Invoke-ProjectGit -GitArguments @('merge','--ff-only',$taskFetchedCommit) | Out-Null
-        & (Join-Path $PSScriptRoot 'Validate-PublicProject.ps1')
         $taskHeadCommit=$taskFetchedCommit
     }
 
@@ -79,19 +98,13 @@ try {
         & (Join-Path $PSScriptRoot 'Validate-PublicProject.ps1') -Revision $taskCommit
     }
 
-    $taskReviewCommit=$null
-    $taskComparisonCommit=$taskFetchedCommit
-    if($taskCheckedCommits.Count -or $taskDirty.Count) {
-        $taskReviewEntries=@(Invoke-ProjectGit -GitArguments @('for-each-ref','--format=%(refname) %(objectname)',$taskReviewTrackingRef))
-        $taskReviewEntry=$taskReviewEntries | Where-Object { $_.StartsWith($taskReviewTrackingRef+' ',[StringComparison]::Ordinal) } | Select-Object -First 1
-        if($taskReviewEntry) {
-            $taskReviewCommit=($taskReviewEntry -split ' ',2)[1]
-            $taskReviewOnlyCount=[int]((Invoke-ProjectGit -GitArguments @('rev-list','--count',($taskHeadCommit+'..'+$taskReviewCommit))) -join '')
-            if($taskReviewOnlyCount) { throw 'The GitHub review branch has commits absent from local main. Review them before publishing.' }
-            $taskPendingReviewCount=[int]((Invoke-ProjectGit -GitArguments @('rev-list','--count',($taskFetchedCommit+'..'+$taskReviewCommit))) -join '')
-            if($taskPendingReviewCount) { $taskComparisonCommit=$taskReviewCommit }
-        }
+    # Refresh the aggregate only after accepting the incoming Git state.
+    if($RefreshResults) { & (Join-Path $PSScriptRoot 'Export-Results.ps1') }
+    if($RefreshResults -or $taskBehind -gt 0) {
+        & (Join-Path $PSScriptRoot 'Validate-PublicProject.ps1')
+        $taskDirty=@(Invoke-ProjectGit -GitArguments @('status','--porcelain'))
     }
+    & (Join-Path $PSScriptRoot 'Cleanup-Project.ps1')
 
     if($taskDirty.Count) {
         $taskAllowed=Get-Content -LiteralPath (Join-Path $taskRoot 'public-files.json') -Raw | ConvertFrom-Json

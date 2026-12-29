@@ -12,6 +12,16 @@ Run `.\scripts\Get-StartupStatus.ps1` from the project directory. The `current_b
 
 The `bitlocker_boot_history` section counts recorded startups and gives the most recent time for each protector. It uses a 14-day window by default. A recovery screen that was dismissed before Windows started may leave no recovery-password startup record. The `bitlocker_protection` field comes from a live query that requires Administrator access.
 
+### When a startup path changes
+
+This laptop prompted for recovery when switching to stock and again when returning to the normal unlocker path. PCR 2 showed a different count of measured startup events in each direction. BitLocker subsequently recorded resealing to the TPM. Secure Boot and BitLocker protection were on after both boots. A changed count alone cannot identify the responsible component or predict the next startup.
+
+- `current_boot.pcr_mismatch` reports the register index and expected and observed event counts from a unique BitLocker driver event 24706 or 24707.
+- `current_boot.bitlocker_input_ms` reports the time Windows Boot Manager waited for input from Kernel-Boot event 32. It does not contain the input itself.
+- Missing, malformed or ambiguous evidence leaves the corresponding field null. The script does not publish raw event data, protector identifiers or recovery keys.
+
+Check these fields separately from the GPU loader log. [Microsoft describes the TPM measurements used during startup](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/configure#configure-tpm-platform-validation-profile-for-native-uefi-firmware-configurations).
+
 ## Local rollback
 
 The local, ignored `test-v2.1.11/STARTUP-UNLOCK-RECOVERY.txt` contains the exact recovery and Administrator-shell rollback command for this PC. Its ownership record is kept locally under ProgramData, alongside a verified backup of the original EFI files and an exported BCD store in the private workspace.

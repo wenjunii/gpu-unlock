@@ -1,8 +1,12 @@
 # GPU unlock on an MSI Vector GP76
 
-Results and maintenance tools for a tested **RTX 3080 Ti Laptop GPU with 16 GB VRAM**. The configured laptop unlocks automatically from its internal EFI system partition, then starts Windows with **Secure Boot, BitLocker protection, and Memory Integrity enabled**. Daily startup does not require the test USB.
+Benchmark results and maintenance tools for an **RTX 3080 Ti Laptop GPU with 16 GB VRAM**. This laptop runs the unlocker from the internal EFI system partition before starting Windows. Secure Boot, BitLocker protection and Memory Integrity were on after verification. Normal startup uses no USB drive.
 
-This is a record of one experimental setup, with diagnostic and benchmark source. It is not a general-purpose installer. Machine-specific administrative helpers and recovery material stay local; this public repository does not flash a BIOS, modify drivers, or install an unlocker.
+**December 28, 2026 update.** The short FP16 test on driver **621.47** measured **36.63 TFLOPS stock and 50.94 unlocked (+39.1%)**. Only FP16 has a stock comparison. Two longer stock attempts stopped on hardware thermal slowdown flags. [See the test windows and limitations](docs/RESULTS.md).
+
+**BitLocker prompted on both changes of startup path.** Skipping the unlock and returning to the usual path each changed the TPM measurements on this laptop. Keep the recovery key accessible outside the PC and private. See [startup checks and recovery](docs/RECOVERY.md).
+
+This repository documents one experimental setup. It contains diagnostic and benchmark source. The installer, boot files, signing material and recovery backups stay private.
 
 ## Tested configuration
 
@@ -10,19 +14,19 @@ This is a record of one experimental setup, with diagnostic and benchmark source
 | --- | --- |
 | Laptop | MSI Vector GP76 12UHSO |
 | GPU | NVIDIA RTX 3080 Ti Laptop, 16 GB, PCI device `10de:2420` |
-| NVIDIA driver | 621.14 |
+| NVIDIA driver | 621.14 for the full comparison, 621.47 for the short follow-up |
 | Unlocker | `nv-uefi-unlocker` v2.1.11 |
 | MSI Center GPU Switch | **Discrete Graphics Mode** |
 | Windows Fast Startup | **Disabled** |
 | Secure Boot / BitLocker / Memory Integrity | **On** |
 | Normal boot | Internal `NV Unlock GP76` entry, five-second automatic countdown |
-| Verification date | November 8, 2026, America/New_York |
+| Full protected-restart verification | November 8, 2026 |
 
 Leave MSI Center in Discrete Graphics Mode for the tested configuration. GPU power-off, sleep or hibernation can clear the volatile unlock; restarting through the unlocker applies it again. Sleep/resume and long-duration stability have not been validated.
 
-## Measured results
+## Full comparison on driver 621.14
 
-Matched PyTorch matrix multiplication on the same laptop and driver:
+The November test used three rounds of 60 timed matrix multiplies per mode. Compare rows within this table. The December test used a different driver and shorter measurement windows.
 
 | Compute mode | Stock TFLOPS | Final protected boot TFLOPS | Change |
 | --- | ---: | ---: | ---: |
@@ -56,9 +60,9 @@ The loader still reports a **scrubber timeout** and proceeds. Its remaining tran
 
 | Script | Purpose |
 | --- | --- |
-| `Get-StartupStatus.ps1` | Read-only BitLocker evidence for the current boot, startup history, and a benchmark driver comparison |
-| `Benchmark-Tensor.py` | Run a matched CUDA GEMM benchmark and compare saved reports offline |
-| `Export-Results.ps1` | Validate and export completed, protected-startup results |
+| `Get-StartupStatus.ps1` | Read GPU inventory, driver comparison, BitLocker input time and TPM mismatch counts |
+| `Benchmark-Tensor.py` | Run a CUDA matrix benchmark or compare saved reports offline |
+| `Export-Results.ps1` | Export the protected baseline or print a separate short comparison for review |
 | `Validate-PublicProject.ps1` | Check publication paths, privacy, source syntax, benchmark values and manual-only Actions |
 | `Cleanup-Project.ps1` | Recycle exact, verified scratch files from the private cleanup manifest |
 | `Sync-Project.ps1` | Validate and sync public files through the GitHub review branch |
@@ -66,10 +70,6 @@ The loader still reports a **scrubber timeout** and proceeds. Its remaining tran
 ```powershell
 # Read status and recent startup events. Use an Administrator shell for live protection queries.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Get-StartupStatus.ps1
-
-# Use an existing CUDA-enabled PyTorch environment; this runs a GPU workload.
-New-Item -ItemType Directory -Force .\.local\results | Out-Null
-python .\scripts\Benchmark-Tensor.py --label current --output .\.local\results\benchmark.json
 
 # Validate the public source without running a GPU benchmark or an Actions workflow.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Validate-PublicProject.ps1
@@ -81,21 +81,44 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Sync-Project.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Sync-Project.ps1 -Push -RefreshResults
 ```
 
-The PowerShell tools support Windows PowerShell 5.1 and PowerShell 7. The `current_boot` section shows when Windows started and identifies a BitLocker protector when a single matching event appears in the first minute. The history summary counts TPM v2 and recovery-password startups over 14 days by default. Set `-BootHistoryDays` for a different window. Unavailable queries appear as `null` with notes. Use throughput and firmware evidence to verify the tensor unlock.
+### Read the startup report
+
+The PowerShell tools support Windows PowerShell 5.1 and PowerShell 7. In `current_boot`, the script identifies the BitLocker protector when exactly one matching event appears in the first minute after Windows starts. Missing or ambiguous events leave the protector, event ID and event time as JSON `null`. The live `bitlocker_protection` query requires Administrator access.
+
+The same section reports `bitlocker_input_ms` and `pcr_mismatch` when the matching events are available. The mismatch contains only the PCR index and expected and observed event counts. These independent fields can be `null`. A recovery event alone cannot tell you whether the GPU unlock ran.
+
+The `bitlocker_boot_history` section counts recorded TPM v2 and recovery-password startups over 14 days by default. Use `-BootHistoryDays` to change the window. A count of zero with a `null` timestamp means the log had no matching event in that window. If the history query fails, the entire section is `null` and `notes` explains why. Use throughput and firmware evidence to verify the tensor unlock.
+
+Use `gpu_inventory` to match an upstream report to your hardware. It lists each NVIDIA GPU's name, PCI vendor and device ID, total VRAM in MiB, driver version, and active display state. The GP76's RTX 3080 Ti Laptop reports `10de:2420` and `16384` MiB. Check the laptop model and tested boot configuration as well when reading compatibility reports.
 
 The `benchmark_reference` section pairs the published driver and unlocker versions with the live NVIDIA driver for a GPU whose name matches the benchmark. `driver_matches` is `false` when those driver versions differ and `null` when a single matching GPU with a readable version cannot be identified.
 
-### Compare saved benchmark reports
+### Run a short benchmark on Windows
 
-Use the raw JSON files from two `Benchmark-Tensor.py` runs. The comparison runs on the CPU with the Python standard library and prints median TFLOPS and percentage change for FP16, BF16, and the FP32 control.
+This command runs a GPU workload. Use an existing CUDA-enabled PyTorch environment on AC power with one NVIDIA GPU. The short mode needs Windows power status, the NVIDIA Management Library (NVML) and readable `nvidia-smi` counters. It does not change power settings. The label describes the run and cannot switch or verify the boot path.
 
 ```powershell
-python .\scripts\Benchmark-Tensor.py --compare .\.local\results\baseline.json .\.local\results\candidate.json
+New-Item -ItemType Directory -Force .\.local\results | Out-Null
+python .\scripts\Benchmark-Tensor.py --short --label current --output .\.local\results\short.json
 ```
 
-The two reports must agree on GPU, NVIDIA driver, PyTorch and CUDA versions, and workload settings. Each needs passing numerical checks and a matching output sample hash for every mode. For a new unlocker build, keep the driver and runtime fixed and record the build used for each private run. See [results and methodology](docs/RESULTS.md).
+Short mode waits for cooling before each round and stops at 60°C, on loss of AC, on a thermal or hardware slowdown or power brake signal, or if monitoring fails. These are conservative test limits for this laptop. A stop leaves no completed report. Investigate repeated warnings before retrying. Omitting `--short` selects the original longer workload without the short-mode monitor. [Method and stop conditions](docs/RESULTS.md).
 
-The public aggregate comes from a completed protected-startup report. Before replacing `docs/results.json`, the exporter checks field types, protected-boot evidence and whether each saved gain agrees with its two throughput values. The same checks apply when Git validates staged or fetched results.
+### Compare saved benchmark reports
+
+Compare the raw JSON files from two `Benchmark-Tensor.py` runs offline using the Python standard library. Add `--table` to see median TFLOPS, the slowest and fastest rounds, and the percentage change for FP16, BF16, and the FP32 control. Omit `--table` for JSON output.
+
+```powershell
+python .\scripts\Benchmark-Tensor.py --compare .\.local\results\baseline.json .\.local\results\candidate.json --table
+```
+
+The comparison checks the warmup and sample counts for every mode. When raw timings are present, it recomputes each median and checks throughput against the matrix dimensions. Older rounds with only a throughput value still contribute to the median and range. Use the same test mode for both runs. A partial report or a mix of full and short sample counts will be rejected.
+
+The two reports must agree on GPU name, NVIDIA driver, PyTorch and CUDA versions, and workload settings. Each mode must pass its numerical checks and have matching output sample hashes.
+
+The comparison rejects conflicting PCI device IDs or VRAM sizes even if one of the readings is missing. A field appears in the matched setup only when both reports record it before and after each run. The table marks incomplete fields as `unavailable`. For a new unlocker build, keep the driver and runtime fixed and record the build used for each private run. See [results and methodology](docs/RESULTS.md).
+
+The public aggregate comes from a completed protected-startup report. Before replacing `docs/results.json`, the exporter checks field types, protected-boot evidence and whether each saved gain agrees with its two throughput values. A newer published aggregate takes precedence over an older local report. The same data checks apply when Git validates staged or fetched results.
 
 ## Recovery and local material
 
@@ -109,7 +132,7 @@ Completed disposable task artifacts are cleaned automatically after verification
 
 Regular sync runs locally at **09:15 America/New_York**. It fetches once and pushes validated public changes to `sync/gpu-project/review`. The same branch is reused, and a repeated run with the same files skips the push. To publish to protected `main`, open a pull request from the review branch and choose **Create a merge commit** so the published commits stay in the local history.
 
-A per-project lock prevents overlapping runs. Sync validates fetched commits before checkout and staged and unpublished files before push. It can fast-forward to a pull-request merge whose incoming commits contain exactly the local files. Incoming executable or maintenance-policy changes, divergence, and unfinished Git operations require review.
+A per-project lock prevents overlapping runs. Sync checks both branches before refreshing results or recycling scratch files. It validates fetched commits before checkout and staged and unpublished files before push. It can fast-forward to a pull-request merge whose incoming commits contain exactly the local files. Unexpected review-branch commits, incoming executable or maintenance-policy changes, divergence, and unfinished Git operations require review.
 
 Only files in `public-files.json` can be synced. The repository’s validation workflow runs **manually**. GitHub can run its separate CodeQL checks automatically. Local scheduled work requires this PC and the desktop app to be running. [OpenAI scheduled-task guidance](https://developers.openai.com/training/walkthroughs/scheduled-tasks).
 

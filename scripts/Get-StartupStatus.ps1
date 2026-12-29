@@ -4,7 +4,37 @@ param([ValidateRange(1,365)][int]$BootHistoryDays=14)
 $ErrorActionPreference='Stop'
 if($env:OS -ne 'Windows_NT') { throw 'This startup diagnostic requires Windows.' }
 
-function Get-BenchmarkReference([string]$Path,[string[]]$NvidiaRows) {
+function ConvertFrom-NvidiaGpuRows([string[]]$Rows) {
+    foreach($row in ($Rows | ConvertFrom-Csv -Header name,driver_version,display_active,pci_device_id,vram_mib)) {
+        $driverVersion=([string]$row.driver_version).Trim()
+        if($driverVersion -notmatch '^\d+(?:\.\d+)+$') { $driverVersion=$null }
+
+        $displayActive=$null
+        switch(([string]$row.display_active).Trim()) {
+            'Enabled' { $displayActive=$true }
+            'Disabled' { $displayActive=$false }
+        }
+
+        $deviceId=([string]$row.pci_device_id).Trim()
+        $pciId=$null
+        if($deviceId -match '^0x([0-9a-f]{4})([0-9a-f]{4})$') {
+            # NVIDIA reports the device ID first and the vendor ID second.
+            $pciId=('{0}:{1}' -f $Matches[2],$Matches[1]).ToLowerInvariant()
+        }
+        $vram=0
+        if(-not [int]::TryParse(([string]$row.vram_mib).Trim(),[ref]$vram) -or $vram -le 0) { $vram=$null }
+
+        [pscustomobject]@{
+            name=([string]$row.name).Trim()
+            driver_version=$driverVersion
+            display_active=$displayActive
+            pci_id=$pciId
+            vram_mib=$vram
+        }
+    }
+}
+
+function Get-BenchmarkReference([string]$Path,[object[]]$GpuInventory) {
     $data=Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
     $platform=$data.platform
     foreach($field in @('laptop','gpu','driver','unlocker')) {
@@ -20,14 +50,10 @@ function Get-BenchmarkReference([string]$Path,[string[]]$NvidiaRows) {
     $gpuName=$platform.gpu.Trim() -replace ',\s*\d+(?:\.\d+)?\s+(?:GB|GiB)$',''
     $observedDriver=$null
     $driverMatches=$null
-    $matchingGpus=@($NvidiaRows | ConvertFrom-Csv -Header name,driver,display_active |
-        Where-Object { ([string]$_.name).Trim() -ieq $gpuName })
-    if($matchingGpus.Count -eq 1) {
-        $driver=([string]$matchingGpus[0].driver).Trim()
-        if($driver -match '^\d+(?:\.\d+)+$') {
-            $observedDriver=$driver
-            $driverMatches=$driver -ceq $platform.driver.Trim()
-        }
+    $matchingGpus=@($GpuInventory | Where-Object Name -eq $gpuName)
+    if($matchingGpus.Count -eq 1 -and $matchingGpus[0].driver_version) {
+        $observedDriver=$matchingGpus[0].driver_version
+        $driverMatches=$observedDriver -ceq $platform.driver.Trim()
     }
 
     return [ordered]@{
@@ -41,6 +67,18 @@ function Get-BenchmarkReference([string]$Path,[string[]]$NvidiaRows) {
     }
 }
 
+function Get-BootEventNumber($Event,[string]$Field) {
+    # Limit output to expected integer fields. Never serialize the event XML.
+    try {
+        $xml=[xml]$Event.ToXml()
+        $matchesForField=@($xml.Event.EventData.Data | Where-Object { $_.Name -ceq $Field })
+        if($matchesForField.Count -ne 1) { return $null }
+        $text=$matchesForField[0].'#text'
+        if($text -cmatch '^[0-9]{1,10}$') { return [long]$text }
+    } catch { return $null }
+    return $null
+}
+
 function Get-CurrentBootStatus([datetime]$StartedUtc,[object[]]$BootEvents) {
     $windowEnd=$StartedUtc.AddMinutes(1)
     $matchingEvents=@(foreach($event in $BootEvents) {
@@ -48,25 +86,52 @@ function Get-CurrentBootStatus([datetime]$StartedUtc,[object[]]$BootEvents) {
         $eventUtc=$event.TimeCreated.ToUniversalTime()
         if($eventUtc -ge $StartedUtc -and $eventUtc -le $windowEnd) { $event }
     })
-    $matchedEvent=if($matchingEvents.Count -eq 1) { $matchingEvents[0] }
-    $protector=if($matchedEvent) {
-        switch($matchedEvent.Id) {
-            24711 { 'tpm_v2' }
-            24652 { 'recovery_password' }
+    # Windows PowerShell 5.1 can serialize an empty pipeline as {} instead of null.
+    $status=[ordered]@{
+        started_at_utc=$StartedUtc.ToString('o')
+        bitlocker_protector=$null
+        bitlocker_event_id=$null
+        bitlocker_event_utc=$null
+        bitlocker_input_ms=$null
+        pcr_mismatch=$null
+    }
+    $inputEvents=@($matchingEvents | Where-Object Id -eq 32)
+    if($inputEvents.Count -eq 1) {
+        $status.bitlocker_input_ms=Get-BootEventNumber $inputEvents[0] 'BitlockerUserInputTime'
+    }
+    $mismatches=@($matchingEvents | Where-Object { $_.Id -in 24706,24707 })
+    if($mismatches.Count -eq 1) {
+        $event=$mismatches[0]
+        $index=Get-BootEventNumber $event 'MismatchedPcr'
+        $expected=Get-BootEventNumber $event 'ExpectedEventsCount'
+        $observed=Get-BootEventNumber $event 'ObservedEventsCount'
+        if($null -ne $index -and $index -le 23 -and $null -ne $expected -and $null -ne $observed) {
+            $status.pcr_mismatch=[ordered]@{
+                index=$index
+                expected_events=$expected
+                observed_events=$observed
+            }
         }
     }
-    return [ordered]@{
-        started_at_utc=$StartedUtc.ToString('o')
-        bitlocker_protector=$protector
-        bitlocker_event_id=$(if($protector) { $matchedEvent.Id })
-        bitlocker_event_utc=$(if($protector) { $matchedEvent.TimeCreated.ToUniversalTime().ToString('o') })
+    $protectors=@($matchingEvents | Where-Object { $_.Id -in 24711,24652 })
+    if($protectors.Count -ne 1) { return $status }
+
+    $matchedEvent=$protectors[0]
+    switch($matchedEvent.Id) {
+        24711 { $status.bitlocker_protector='tpm_v2' }
+        24652 { $status.bitlocker_protector='recovery_password' }
+        default { return $status }
     }
+    $status.bitlocker_event_id=$matchedEvent.Id
+    $status.bitlocker_event_utc=$matchedEvent.TimeCreated.ToUniversalTime().ToString('o')
+    return $status
 }
 
 $taskPrincipal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 $taskAdmin=$taskPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $taskNotes=New-Object 'System.Collections.Generic.List[string]'
 $taskSB=$null; $taskSBVerified=$false; $taskBL=$null; $taskEncrypted=$null; $taskIntegrity=$null; $taskFastStartup=$null; $taskGPU=@()
+$taskGpuInventory=@()
 if($taskAdmin) {
     try { $taskSB=Confirm-SecureBootUEFI; $taskSBVerified=$true } catch { $taskNotes.Add('UEFI Secure Boot query unavailable.') }
     try { $taskVolume=Get-BitLockerVolume -MountPoint $env:SystemDrive; $taskBL=$taskVolume.ProtectionStatus.ToString(); $taskEncrypted=$taskVolume.EncryptionPercentage } catch { $taskNotes.Add('BitLocker query unavailable.') }
@@ -78,14 +143,23 @@ try { $taskDG=Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -Cla
 try { $taskValue=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name HiberbootEnabled).HiberbootEnabled; if($null -ne $taskValue){$taskFastStartup=([int]$taskValue -eq 1)} } catch { $taskNotes.Add('Fast Startup status unavailable.') }
 try {
     $taskSmi=Get-Command nvidia-smi -CommandType Application -ErrorAction Stop | Select-Object -First 1
-    $taskRows=@(& $taskSmi.Source --query-gpu=name,driver_version,display_active --format=csv,noheader)
-    if($LASTEXITCODE -ne 0) { throw 'GPU query failed.' }; $taskGPU=$taskRows
+    $taskRows=@(& $taskSmi.Source --query-gpu=name,driver_version,display_active,pci.device_id,memory.total --format=csv,noheader,nounits)
+    if($LASTEXITCODE -eq 0) {
+        # Preserve the original three-column strings for existing consumers.
+        $taskGPU=@($taskRows -replace '(?:,[^,]*){2}$','')
+    } else {
+        $taskRows=@(& $taskSmi.Source --query-gpu=name,driver_version,display_active --format=csv,noheader)
+        if($LASTEXITCODE -ne 0) { throw 'GPU query failed.' }
+        $taskGPU=$taskRows
+        $taskNotes.Add('NVIDIA PCI device ID and VRAM queries unavailable.')
+    }
+    $taskGpuInventory=@(ConvertFrom-NvidiaGpuRows $taskRows)
 } catch { $taskNotes.Add('NVIDIA GPU status unavailable.') }
 
 $taskBenchmarkReference=$null
 try {
     $taskResultPath=Join-Path (Split-Path $PSScriptRoot -Parent) 'docs/results.json'
-    $taskBenchmarkReference=Get-BenchmarkReference $taskResultPath $taskGPU
+    $taskBenchmarkReference=Get-BenchmarkReference $taskResultPath $taskGpuInventory
     if($null -eq $taskBenchmarkReference.observed_driver) {
         $taskNotes.Add('A live driver version could not be identified for the benchmark GPU.')
     }
@@ -111,8 +185,9 @@ try {
     $taskBootEvents=@(Get-WinEvent -FilterHashtable @{
         LogName='System'
         ProviderName='Microsoft-Windows-BitLocker-Driver'
-        Id=24711,24652
-        StartTime=$taskEventStart
+        Id=24711,24652,24706,24707
+        # Get-WinEvent expects local filter times. Compare returned events in UTC.
+        StartTime=$taskEventStart.ToLocalTime()
     } -ErrorAction Stop)
 } catch {
     if($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
@@ -130,14 +205,34 @@ if($taskBootHistoryAvailable) {
         window_start_utc=$taskHistoryStart.ToString('o')
         tpm_v2_starts=$taskTpmStarts.Count
         recovery_password_starts=$taskRecoveryStarts.Count
-        latest_tpm_v2_start_utc=$(if($taskTpmStarts.Count) { $taskTpmStarts[0].TimeCreated.ToUniversalTime().ToString('o') })
-        latest_recovery_password_start_utc=$(if($taskRecoveryStarts.Count) { $taskRecoveryStarts[0].TimeCreated.ToUniversalTime().ToString('o') })
+        latest_tpm_v2_start_utc=$null
+        latest_recovery_password_start_utc=$null
+    }
+    if($taskTpmStarts.Count) {
+        $taskBootHistory.latest_tpm_v2_start_utc=$taskTpmStarts[0].TimeCreated.ToUniversalTime().ToString('o')
+    }
+    if($taskRecoveryStarts.Count) {
+        $taskBootHistory.latest_recovery_password_start_utc=$taskRecoveryStarts[0].TimeCreated.ToUniversalTime().ToString('o')
     }
 }
 
 $taskCurrentBoot=$null
 if($taskStartedUtc) {
-    $taskCurrentBoot=Get-CurrentBootStatus $taskStartedUtc $taskBootEvents
+    $taskInputEvents=@()
+    try {
+        $taskInputEvents=@(Get-WinEvent -FilterHashtable @{
+            LogName='System'
+            ProviderName='Microsoft-Windows-Kernel-Boot'
+            Id=32
+            StartTime=$taskStartedUtc.ToLocalTime()
+            EndTime=$taskStartedUtc.AddMinutes(1).ToLocalTime()
+        } -ErrorAction Stop)
+    } catch {
+        if($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
+            $taskNotes.Add('BitLocker input timing unavailable.')
+        }
+    }
+    $taskCurrentBoot=Get-CurrentBootStatus $taskStartedUtc ($taskBootEvents+$taskInputEvents)
     if($taskBootHistoryAvailable -and $null -eq $taskCurrentBoot.bitlocker_protector) {
         $taskNotes.Add('A BitLocker protector event could not be uniquely matched to the current Windows boot.')
     }
@@ -152,6 +247,7 @@ if($taskStartedUtc) {
     memory_integrity=$taskIntegrity
     fast_startup_enabled=$taskFastStartup
     gpu=$taskGPU
+    gpu_inventory=$taskGpuInventory
     notes=@($taskNotes.ToArray())
     note='Status flags do not establish the unlock; use throughput and firmware evidence.'
     bitlocker_boot_history=$taskBootHistory
